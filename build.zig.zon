@@ -1,0 +1,17 @@
+.{
+    .name = .mox,
+    .version = "0.1.0",
+    .fingerprint = 0x3f50f07f12876f0,
+    .minimum_zig_version = "0.14.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "build",
+        "src",
+        "tools/io",
+        "examples",
+        "LICENSE",
+        "README.md",
+    },
+}

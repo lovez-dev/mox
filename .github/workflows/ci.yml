@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / ${{ matrix.optimize }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            optimize: Debug
+            suite: full
+          - os: ubuntu-24.04
+            optimize: ReleaseSafe
+            suite: linux
+          - os: windows-latest
+            optimize: Debug
+            suite: windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.14.1
+      - name: Check and test
+        run: zig build check test --summary all -Doptimize=${{ matrix.optimize }}
+      - name: Check additional I/O examples
+        if: matrix.suite == 'full'
+        run: zig build check-extras --summary all
+      - name: Test task board browser logic
+        if: matrix.suite == 'full'
+        run: node --test examples/board/board.test.mjs

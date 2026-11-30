@@ -1,0 +1,2130 @@
+//! Completion-driven connections; buffers survive all operation and close results.
+
+const std = @import("std");
+const io = @import("mox_io");
+const diagnostics = @import("../diagnostics.zig");
+
+const t = io.types;
+const config_types = @import("config.zig");
+const response_types = @import("../response.zig");
+const websocket_types = @import("../websocket/types.zig");
+const context_types = @import("../context.zig");
+const http = @import("../http.zig");
+const routing = @import("../router.zig");
+const wire = @import("session.zig");
+const ws = @import("../websocket/protocol.zig");
+const framing = @import("proxy_framing.zig");
+const proxy = @import("proxy_protocol.zig");
+const Observation = @import("observation.zig").Observation;
+const state = @import("connection_state.zig");
+const Admission = @import("admission.zig").Admission;
+const Budget = @import("memory.zig").Budget;
+
+// Polling errors do not retire native buffer borrows. Keep pumping with bounded
+// backoff until retirement succeeds instead of freeing live resources or busy-spinning.
+const PollRecovery = struct {
+    attempts: u32 = 0,
+
+    fn nextDelayMs(self: *PollRecovery) u32 {
+        self.attempts +|= 1;
+        const shift: u5 = @intCast(@min(self.attempts - 1, 10));
+        return @min(@as(u32, 1) << shift, 1000);
+    }
+
+    fn onFailure(
+        self: *PollRecovery,
+        phase: diagnostics.Phase,
+        err: io.Error,
+        detail: ?io.Failure,
+        sink: ?diagnostics.Sink,
+    ) void {
+        const delay_ms = self.nextDelayMs();
+        diagnostics.notify(sink, .{
+            .event = .io_poll_failed,
+            .error_name = @errorName(err),
+            .native = if (detail) |failure| failure.native else null,
+            .phase = phase,
+            .attempt = self.attempts,
+            .retry_delay_ms = delay_ms,
+        });
+        std.Thread.sleep(@as(u64, delay_ms) * std.time.ns_per_ms);
+    }
+};
+
+// Explicitly bound the mutually recursive response and error-response paths.
+const ResponseError = io.Error || std.mem.Allocator.Error || websocket_types.WsSendError || error{
+    InvalidUpgrade,
+    NoSpaceLeft,
+    InvalidHeader,
+};
+
+/// Run the server on the calling thread until it stops or an error occurs.
+/// Keep allocator state, route data, and all caller-owned objects referenced by
+/// config valid until return. Synchronize application state used by worker callbacks.
+/// A configured ServerControl accepts cross-thread shutdown and close requests;
+/// shutdown grants the configured request grace period, while close requests cancellation.
+/// Returning waits for admitted I/O and worker callbacks to retire: shutdown_timeout_ms
+/// bounds the request grace period, not the total time needed to reclaim resources.
+pub fn serve(config: config_types.Config) !void {
+    if (config.max_connections == 0 or config.max_connections > 1_000_000) {
+        return error.InvalidConfiguration;
+    }
+    if (config.control) |control| {
+        if (control.state.cmpxchgStrong(.idle, .running, .acq_rel, .acquire) != null) {
+            return error.ControlAlreadyUsed;
+        }
+    }
+    defer if (config.control) |control| {
+        control.state.store(.stopped, .release);
+    };
+    try run(config);
+}
+
+fn loopOptions(config: config_types.Config) !t.Options {
+    if (config.blocking_handlers and config.executor == .disabled) {
+        return error.InvalidConfiguration;
+    }
+    const count = std.math.cast(u32, config.max_connections) orelse
+        return error.InvalidConfiguration;
+    // Reserve client I/O, proxy/file work and listener/control headroom. This is
+    // HTTP server policy, not a general-purpose I/O capacity formula.
+    return .{
+        .backend = config.backend,
+        .executor = config.executor,
+        .operations = try std.math.add(u32, try std.math.mul(u32, count, 4), 16),
+        .resources = try std.math.add(u32, try std.math.mul(u32, count, 3), 1),
+        .events = 128,
+    };
+}
+
+fn run(config: config_types.Config) !void {
+    var server: Server = undefined;
+    try server.init(config);
+    defer server.deinit();
+    try server.run();
+}
+
+const Server = struct {
+    const Loop = io.Loop;
+    const Self = @This();
+    const Mode = state.Mode;
+
+    config: config_types.Config,
+    loop: Loop,
+    budget: Budget,
+    router: routing.Router,
+    admission: Admission,
+    connections: std.ArrayListUnmanaged(*Connection) = .empty,
+    listener: ?t.Handle = null,
+    listener_pending: usize = 0,
+    accepting: bool = false,
+    draining: bool = false,
+    drain_until: u64 = 0,
+    retry_accept: u64 = 0,
+
+    const Connection = struct {
+        const Transport = state.Transport;
+        const RequestState = state.RequestState;
+        const Worker = state.Worker;
+        const FileTransfer = state.FileTransfer;
+        const WebSocketSession = state.WebSocketSession;
+        const EventStream = state.EventStream;
+        const Upstream = state.Upstream;
+
+        server: *Self,
+        peer: t.Peer = .unknown,
+        transport: Transport,
+        request_state: RequestState,
+        worker: Worker = .{},
+        // Separate storage survives mode transitions until every borrowing operation retires.
+        mode: Mode = .reading,
+        file: FileTransfer = .{},
+        websocket: WebSocketSession = .{},
+        sse: EventStream = .{},
+        upstream: Upstream = .{},
+        stream_done: bool = false,
+        stream_end_on_close: response_types.Stream.End = .cancelled,
+
+        fn allocator(c: *Connection) std.mem.Allocator {
+            return c.server.budget.allocator();
+        }
+
+        fn options(c: *Connection) t.SubmitOptions {
+            const cfg = c.server.config;
+            // HTTP deadlines end at upgrade. Session liveness follows peer I/O and explicit
+            // shutdown.
+            if (c.mode == .websocket or c.mode == .sse) {
+                return .{ .tag = @intFromPtr(c) };
+            }
+            const deadline: ?u64 = if (c.request_state.observation.active and
+                cfg.request_timeout_ms != 0)
+                c.request_state.observation.started_ms * 1_000_000 + @as(
+                    u64,
+                    cfg.request_timeout_ms,
+                ) * 1_000_000
+            else if (cfg.idle_timeout_ms != 0)
+                c.server.loop.now() + @as(u64, cfg.idle_timeout_ms) * 1_000_000
+            else
+                null;
+            return .{ .tag = @intFromPtr(c), .deadline = deadline };
+        }
+
+        fn context(c: *Connection) context_types.Context {
+            return .{
+                .gpa = c.request_state.arena.allocator(),
+                .metrics = c.server.config.metrics,
+                .application_state = c.server.config.application_state,
+                .rate_limit_state = c.server.config.rate_limit_state,
+                .request_ids = c.server.config.request_ids,
+                .request = &c.request_state.request.?,
+                .route_path = if (c.request_state.entry) |entry| entry.path else null,
+                .params = &c.request_state.params,
+                .body = c.request_state.request.?.body,
+                .peer = c.peer,
+            };
+        }
+
+        fn needsRequestObservation(c: *const Connection) bool {
+            // Request deadlines still need a start timestamp when counters and callbacks are
+            // disabled.
+            return c.server.config.request_timeout_ms != 0 or
+                c.server.config.metrics != null or
+                c.server.config.on_request_complete != null;
+        }
+
+        fn receive(c: *Connection) !void {
+            if (c.transport.closing or c.transport.receiving) {
+                return;
+            }
+            _ = try c.server.loop.recv(c.transport.handle.?, &c.transport.scratch, c.options());
+            c.transport.pending += 1;
+            c.transport.receiving = true;
+        }
+
+        fn flush(c: *Connection) !void {
+            if (c.transport.closing or c.transport.sending or c.transport.output.items.len == 0) {
+                return;
+            }
+            std.mem.swap(std.ArrayListUnmanaged(u8), &c.transport.output, &c.transport.tx);
+            _ = try c.server.loop.sendAll(c.transport.handle.?, c.transport.tx.items, c.options());
+            c.transport.pending += 1;
+            c.transport.sending = true;
+        }
+
+        fn closeHandle(c: *Connection, handle: *?t.Handle) void {
+            if (handle.*) |h| {
+                // The reserved close completion follows every operation referencing this handle.
+                c.server.loop.close(h, .{ .tag = @intFromPtr(c) }) catch |err|
+                    if (err != error.NativeFailure) {
+                        @panic("invalid live handle");
+                    };
+                c.transport.pending += 1;
+                handle.* = null;
+            }
+        }
+
+        fn recordError(c: *Connection, err: anyerror) void {
+            // A secondary transport or cleanup error must not hide the original cause.
+            if (c.request_state.observation.error_name == null) {
+                c.request_state.observation.error_name = @errorName(err);
+            }
+        }
+
+        fn closeWithError(c: *Connection, err: anyerror) void {
+            c.recordError(err);
+            c.closeWithStreamEnd(.failed);
+        }
+
+        fn close(c: *Connection) void {
+            c.closeWithStreamEnd(.cancelled);
+        }
+
+        fn closeWithStreamEnd(c: *Connection, stream_end: response_types.Stream.End) void {
+            if (c.transport.closing) {
+                return;
+            }
+            c.transport.closing = true;
+            c.stream_end_on_close = stream_end;
+            if (c.worker.id) |id| {
+                _ = c.server.loop.cancel(id) catch
+                    @panic("worker cancellation violated loop ownership or operation lifetime");
+            }
+            c.closeHandle(&c.transport.handle);
+            c.closeHandle(&c.file.handle);
+            c.closeHandle(&c.upstream.handle);
+        }
+
+        fn removeInput(c: *Connection, count: usize) void {
+            std.mem.copyForwards(
+                u8,
+                c.transport.input.items[0 .. c.transport.input.items.len - count],
+                c.transport.input.items[count..],
+            );
+            c.transport.input.items.len -= count;
+        }
+
+        fn releaseHttpAdmission(c: *Connection) void {
+            if (c.request_state.admitted) {
+                c.server.admission.release();
+                c.request_state.admitted = false;
+            }
+        }
+
+        fn finishObservation(c: *Connection, complete: bool) void {
+            if (c.request_state.observation.finish(
+                c.server.loop.now() / 1_000_000,
+                complete,
+            )) |event| {
+                if (c.server.config.on_request_complete) |callback| {
+                    callback(event);
+                }
+            }
+            c.releaseHttpAdmission();
+            if (c.websocket.admitted) {
+                c.server.admission.releaseWebSocket();
+                c.websocket.admitted = false;
+            }
+        }
+
+        fn releaseRequest(c: *Connection, end: response_types.Stream.End) void {
+            if (c.request_state.response.stream) |stream| {
+                c.request_state.response.stream = null;
+                if (stream.close) |callback| {
+                    callback(stream.state, end);
+                }
+            }
+            if (c.request_state.body_initialized) {
+                c.request_state.body_initialized = false;
+                if (c.request_state.entry.?.body_stream_deinit) |callback| {
+                    var ctx = c.context();
+                    callback(&ctx, c.request_state.body_state);
+                }
+            }
+        }
+
+        fn finish(c: *Connection) !void {
+            c.releaseRequest(.complete);
+            c.finishObservation(true);
+            if (!c.request_state.keep_alive or c.server.draining) {
+                c.close();
+                return;
+            }
+            c.removeInput(c.request_state.consumed);
+            c.request_state.reset(&c.server.budget, c.server.config.request_arena_retain_bytes);
+            c.worker.resetResponse();
+            c.mode = .reading;
+            try c.process();
+        }
+
+        fn fail(c: *Connection, status: std.http.Status) ResponseError!void {
+            c.releaseRequest(.failed);
+            c.request_state.keep_alive = false;
+            try c.respond(.{ .status = status, .body = @tagName(status) });
+        }
+
+        fn process(c: *Connection) !void {
+            if (c.server.draining and c.request_state.request == null) {
+                c.close();
+                return;
+            }
+            if (c.request_state.request == null and !try c.readHead()) {
+                return;
+            }
+            if (!try c.readBody()) {
+                return;
+            }
+
+            if (c.request_state.entry) |entry| {
+                if (entry.proxy) |proxy_options| {
+                    try c.startProxy(proxy_options);
+                    return;
+                }
+            }
+            if (c.server.config.blocking_handlers) {
+                // Unbound Work still pins connection storage through pending; close cancels
+                // work_id.
+                c.worker.id = c.server.loop.work(
+                    .{ .context = c, .run = runHandler },
+                    c.options(),
+                ) catch |err| {
+                    if (err == error.Capacity) {
+                        return c.respond(.{
+                            .status = .service_unavailable,
+                            .body = "service unavailable",
+                        });
+                    }
+                    return err;
+                };
+                c.worker.active = true;
+                c.transport.pending += 1;
+                return;
+            }
+            try c.respond(try c.callHandler());
+        }
+
+        fn readHead(c: *Connection) !bool {
+            if (c.transport.input.items.len != 0 and c.needsRequestObservation() and
+                !c.request_state.observation.active)
+            {
+                c.request_state.observation.start(
+                    c.server.loop.now() / 1_000_000,
+                    c.server.config.metrics,
+                );
+            }
+            const limit = if (c.server.config.max_body_size == 0)
+                std.math.maxInt(usize)
+            else
+                c.server.config.max_body_size;
+            switch (http.parseHeadWithLimit(c.transport.input.items, limit)) {
+                .incomplete => {
+                    try c.receive();
+                    return false;
+                },
+                .malformed => {
+                    try c.fail(.bad_request);
+                    return false;
+                },
+                .expectation_failed => {
+                    try c.fail(.expectation_failed);
+                    return false;
+                },
+                .body_too_large => {
+                    try c.fail(.payload_too_large);
+                    return false;
+                },
+                .request => |req| {
+                    const head_len = req.head.len + 4;
+                    const copy = try c.request_state.arena.allocator().dupe(
+                        u8,
+                        c.transport.input.items[0..head_len],
+                    );
+                    c.request_state.request = http.rebaseHead(req, c.transport.input.items, copy);
+                    c.removeInput(head_len);
+                    c.request_state.keep_alive = req.keep_alive;
+                    if (c.needsRequestObservation() and !c.request_state.observation.active) {
+                        c.request_state.observation.start(
+                            c.server.loop.now() / 1_000_000,
+                            c.server.config.metrics,
+                        );
+                    }
+                    c.request_state.observation.identify(
+                        req.method,
+                        "(unmatched)",
+                    );
+                    if (c.server.admission.acquire(c.server.loop.now() / 1_000_000)) |status| {
+                        try c.fail(status);
+                        return false;
+                    }
+                    c.request_state.admitted = true;
+                    c.request_state.entry = c.server.router.matchEntry(
+                        req.method,
+                        c.request_state.request.?.path,
+                        &c.request_state.params,
+                    );
+                    if (c.request_state.entry) |entry| {
+                        c.request_state.observation.identify(req.method, entry.path);
+                        if (entry.on_body != null) {
+                            if (req.chunked) {
+                                try c.fail(.not_implemented);
+                                return false;
+                            }
+                            var ctx = c.context();
+                            c.request_state.body_state = if (entry.body_stream_init) |callback|
+                                try callback(&ctx)
+                            else
+                                null;
+                            c.request_state.body_initialized = true;
+                        }
+                    }
+                },
+            }
+            return true;
+        }
+
+        fn readBody(c: *Connection) !bool {
+            const req = &c.request_state.request.?;
+            if (c.request_state.body_initialized) {
+                const size = @min(
+                    c.transport.input.items.len,
+                    req.body_expected - c.request_state.body_received,
+                );
+                const final = c.request_state.body_received + size == req.body_expected;
+                if (size != 0 or final) {
+                    var ctx = c.context();
+                    c.request_state.entry.?.on_body.?(
+                        &ctx,
+                        c.request_state.body_state,
+                        c.transport.input.items[0..size],
+                        final,
+                    ) catch |err| {
+                        c.recordError(err);
+                        try c.fail(.bad_request);
+                        return false;
+                    };
+                    c.request_state.body_received += size;
+                    c.removeInput(size);
+                }
+                if (!final) {
+                    try c.receive();
+                    return false;
+                }
+                req.body = "";
+                req.body_complete = true;
+            } else if (req.chunked) {
+                const limit = if (c.server.config.max_body_size == 0)
+                    std.math.maxInt(usize)
+                else
+                    c.server.config.max_body_size;
+                const decoded = c.request_state.chunk_decoder.decode(
+                    c.request_state.arena.allocator(),
+                    c.transport.input.items,
+                    limit,
+                ) catch |err| {
+                    c.recordError(err);
+                    try c.fail(.service_unavailable);
+                    return false;
+                };
+                switch (decoded) {
+                    .incomplete => {
+                        try c.receive();
+                        return false;
+                    },
+                    .malformed => {
+                        try c.fail(.bad_request);
+                        return false;
+                    },
+                    .body_too_large => {
+                        try c.fail(.payload_too_large);
+                        return false;
+                    },
+                    .done => |body| {
+                        req.body = body.body;
+                        req.body_complete = true;
+                        c.request_state.consumed = body.consumed;
+                    },
+                }
+            } else {
+                if (c.transport.input.items.len < req.body_expected) {
+                    try c.receive();
+                    return false;
+                }
+                req.body = c.transport.input.items[0..req.body_expected];
+                req.body_complete = true;
+                c.request_state.consumed = req.body_expected;
+            }
+            return true;
+        }
+
+        fn runHandler(ptr: ?*anyopaque, _: usize) io.Error!usize {
+            const c: *Connection = @ptrCast(@alignCast(ptr.?));
+            c.worker.response = c.callHandler() catch |err| {
+                c.worker.failure = err;
+                c.worker.response = .{ .status = .internal_server_error };
+                return 0;
+            };
+            return 0;
+        }
+
+        fn callHandler(c: *Connection) !response_types.Response {
+            var ctx = c.context();
+            if (c.request_state.entry) |entry| {
+                return entry.handler(&ctx) catch |err| c.mapHandlerError(&ctx, err);
+            }
+
+            var methods: [16]std.http.Method = undefined;
+            const count = c.server.router.allowedMethods(ctx.request.path, &methods);
+            if (count == 0) {
+                return c.server.config.not_found(&ctx) catch |err| c.mapHandlerError(&ctx, err);
+            }
+
+            var allow: std.ArrayListUnmanaged(u8) = .empty;
+            for (methods[0..count], 0..) |method, i| {
+                if (i != 0) {
+                    try allow.appendSlice(ctx.gpa, ", ");
+                }
+                try allow.appendSlice(ctx.gpa, @tagName(method));
+            }
+
+            const allow_headers = try ctx.gpa.alloc(response_types.Header, 1);
+            allow_headers[0] = .{ .name = "allow", .value = allow.items };
+            return .{ .status = .method_not_allowed, .headers = allow_headers };
+        }
+
+        fn mapHandlerError(
+            c: *Connection,
+            ctx: *context_types.Context,
+            err: anyerror,
+        ) response_types.Response {
+            // The loop publishes this failure when handling the response or worker completion.
+            c.worker.failure = err;
+            return c.server.config.error_handler(ctx, err);
+        }
+
+        fn headers(
+            c: *Connection,
+            response: response_types.Response,
+            length: u64,
+            chunked: bool,
+        ) !void {
+            // The connection-owned file buffer is idle until headers finish queuing.
+            // Reuse it instead of probing a 64 KiB stack frame for every response.
+            const bytes = try http.serialize(
+                .{
+                    .status = response.status,
+                    .content_type = response.content_type,
+                    .headers = response.headers,
+                    .body_length = length,
+                    .chunked = chunked,
+                },
+                c.request_state.keep_alive and !c.server.draining,
+                true,
+                &c.transport.response_buffer,
+            );
+            try c.transport.output.appendSlice(c.allocator(), bytes);
+        }
+
+        fn headOnly(c: *Connection) bool {
+            return (if (c.request_state.request) |req|
+                req.method == .HEAD
+            else
+                false) or !http.bodyAllowed(c.request_state.response.status);
+        }
+
+        fn chunkedAllowed(c: *Connection) bool {
+            return c.request_state.request == null or
+                std.mem.eql(u8, c.request_state.request.?.version, "HTTP/1.1");
+        }
+
+        fn recordHandlerFailure(c: *Connection) bool {
+            const err = c.worker.failure orelse return false;
+            c.worker.failure = null;
+            c.recordError(err);
+            if (c.server.config.metrics) |collector| {
+                collector.requestFailed();
+            }
+            return true;
+        }
+        fn respond(c: *Connection, response: response_types.Response) ResponseError!void {
+            _ = c.recordHandlerFailure();
+            c.request_state.response = response;
+            c.request_state.observation.status = @intCast(@intFromEnum(response.status));
+            c.mode = .response;
+            if (@intFromEnum(response.status) < 200 and response.ws_handler == null) {
+                try c.fail(.internal_server_error);
+                return;
+            }
+            if (response.ws_handler != null) {
+                return c.startWebSocket(response);
+            }
+            if (response.sse_handler != null and !c.headOnly()) {
+                return c.startSse(response);
+            }
+            if (response.stream != null) {
+                return c.startStream(response);
+            }
+            if (response.file_path.len != 0) {
+                return c.startFile(response);
+            }
+            try c.headers(response, response.body.len, false);
+            if (!c.headOnly()) {
+                try c.transport.output.appendSlice(c.allocator(), response.body);
+            }
+            try c.flush();
+        }
+
+        fn startWebSocket(c: *Connection, response: response_types.Response) !void {
+            const handler = response.ws_handler orelse unreachable;
+            const req = c.request_state.request orelse return error.InvalidUpgrade;
+            const bytes = wire.websocketUpgrade(
+                c.request_state.arena.allocator(),
+                &req,
+            ) catch |err| {
+                c.recordError(err);
+                try c.fail(switch (err) {
+                    error.InvalidHandshake => .bad_request,
+                    error.OutOfMemory => .service_unavailable,
+                });
+                return;
+            };
+            if (!c.server.admission.acquireWebSocket()) {
+                return c.respond(.{
+                    .status = .service_unavailable,
+                    .body = "service unavailable",
+                });
+            }
+            c.websocket.admitted = true;
+            c.releaseHttpAdmission();
+            c.websocket.handler = handler;
+            c.mode = .websocket;
+            c.request_state.observation.status = 101;
+            try c.transport.output.appendSlice(c.allocator(), bytes);
+            if (response.blocking_ws != null and response.body.len != 0) {
+                try wsSend(c, .text, response.body);
+            }
+            try c.flush();
+        }
+
+        fn startSse(c: *Connection, response: response_types.Response) !void {
+            if (!c.chunkedAllowed()) {
+                try c.fail(.http_version_not_supported);
+                return;
+            }
+            c.mode = .sse;
+            c.request_state.keep_alive = false;
+            var response_ = response;
+            response_.content_type = "text/event-stream";
+            try c.headers(response_, 0, c.chunkedAllowed());
+            try c.flush();
+        }
+
+        fn startStream(c: *Connection, response: response_types.Response) !void {
+            if (!c.chunkedAllowed() and !c.headOnly()) {
+                try c.fail(.http_version_not_supported);
+                return;
+            }
+            c.mode = if (c.headOnly()) .response else .stream;
+            c.stream_done = false;
+            try c.headers(response, 0, c.chunkedAllowed());
+            try c.flush();
+        }
+
+        fn startFile(c: *Connection, response: response_types.Response) !void {
+            if (c.server.config.assets) |assets| {
+                if (assets.readFile(
+                    std.mem.trimLeft(u8, response.file_path, "/"),
+                ) catch null) |data| {
+                    try c.headers(response, data.len, false);
+                    if (!c.headOnly()) {
+                        try c.transport.output.appendSlice(c.allocator(), data);
+                    }
+                    try c.flush();
+                    return;
+                }
+            }
+            c.mode = .file;
+            _ = try c.server.loop.openFileAsync(response.file_path, .{}, c.options());
+            c.transport.pending += 1;
+            return;
+        }
+
+        fn afterSend(c: *Connection) !void {
+            if (c.transport.output.items.len != 0) {
+                try c.flush();
+                return;
+            }
+            switch (c.mode) {
+                .response => try c.finish(),
+                .stream => {
+                    if (c.stream_done) {
+                        try c.finish();
+                        return;
+                    }
+                    var writer: response_types.StreamWriter = .{
+                        .buffer = &c.transport.response_buffer,
+                    };
+                    const stream = c.request_state.response.stream.?;
+                    stream.next(stream.state, &writer) catch |err| {
+                        c.closeWithError(err);
+                        return;
+                    };
+                    if (writer.len == 0 and !writer.finished) {
+                        return error.EmptyStreamChunk;
+                    }
+                    if (writer.len != 0) {
+                        try wire.appendChunk(
+                            c.allocator(),
+                            &c.transport.output,
+                            c.transport.response_buffer[0..writer.len],
+                        );
+                    }
+                    if (writer.finished) {
+                        try wire.finishChunks(c.allocator(), &c.transport.output);
+                        c.stream_done = true;
+                    }
+                    try c.flush();
+                },
+                .file => {
+                    if (c.headOnly() or c.file.offset == c.file.size) {
+                        c.closeHandle(&c.file.handle);
+                        try c.finish();
+                        return;
+                    }
+
+                    const length: usize = @intCast(@min(
+                        c.transport.response_buffer.len,
+                        c.file.size - c.file.offset,
+                    ));
+                    _ = try c.server.loop.readAt(
+                        c.file.handle.?,
+                        c.transport.response_buffer[0..length],
+                        c.file.offset,
+                        c.options(),
+                    );
+                    c.transport.pending += 1;
+                },
+                .websocket => {
+                    if (c.websocket.closing and c.websocket.deadline == 0) {
+                        c.close();
+                    } else {
+                        try c.processWs();
+                    }
+                },
+                .sse => {
+                    try c.receive();
+                    try c.pumpSse();
+                },
+                else => {},
+            }
+        }
+
+        fn wsSend(
+            ptr: *anyopaque,
+            opcode: websocket_types.WsOpcode,
+            data: []const u8,
+        ) websocket_types.WsSendError!void {
+            const c: *Connection = @ptrCast(@alignCast(ptr));
+            if (c.transport.closing or c.websocket.closing) {
+                return error.Closed;
+            }
+            if (data.len > c.server.config.ws_max_message_size) {
+                return error.MessageTooLarge;
+            }
+            if (opcode == .text and !std.unicode.utf8ValidateSlice(data)) {
+                return error.InvalidUtf8;
+            }
+            wire.appendFrame(
+                c.allocator(),
+                &c.transport.output,
+                opcode,
+                data,
+                c.server.config.ws_max_queue_size -| c.transport.tx.items.len,
+            ) catch |err| return switch (err) {
+                error.QueueFull => error.QueueFull,
+                else => error.OutOfMemory,
+            };
+        }
+
+        fn wsClose(ptr: *anyopaque) void {
+            const c: *Connection = @ptrCast(@alignCast(ptr));
+            c.endWs(1000);
+        }
+
+        fn endWs(c: *Connection, code: u16) void {
+            if (c.websocket.closing or c.transport.closing) {
+                return;
+            }
+            var payload: [2]u8 = undefined;
+            std.mem.writeInt(u16, &payload, code, .big);
+            wire.appendFrame(
+                c.allocator(),
+                &c.transport.output,
+                .close,
+                &payload,
+                c.server.config.ws_max_queue_size -| c.transport.tx.items.len,
+            ) catch |err| {
+                c.closeWithError(err);
+                return;
+            };
+            c.websocket.closing = true;
+            c.websocket.deadline = c.server.loop.now() + 5_000_000_000;
+        }
+
+        fn runWs(ptr: ?*anyopaque, _: usize) io.Error!usize {
+            const c: *Connection = @ptrCast(@alignCast(ptr.?));
+            c.worker.result = c.request_state.response.blocking_ws.?(
+                c.request_state.response.ws_state,
+                c.worker.arena.?.allocator(),
+                c.worker.message,
+            ) catch |err| {
+                c.worker.failure = err;
+                return 0;
+            };
+            return 0;
+        }
+
+        fn startWsWork(c: *Connection, message: websocket_types.WsMessage) !void {
+            c.worker.arena = std.heap.ArenaAllocator.init(c.allocator());
+            errdefer {
+                c.worker.arena.?.deinit();
+                c.worker.arena = null;
+            }
+            c.worker.message = .{
+                .opcode = message.opcode,
+                .data = try c.worker.arena.?.allocator().dupe(u8, message.data),
+            };
+            c.worker.id = try c.server.loop.work(.{ .context = c, .run = runWs }, c.options());
+            c.worker.active = true;
+            c.worker.kind = .websocket;
+            c.transport.pending += 1;
+        }
+
+        const FrameAction = enum { next, stop, finish };
+
+        fn processWs(c: *Connection) !void {
+            if (c.worker.active) {
+                return;
+            }
+            if (c.request_state.consumed != 0) {
+                c.removeInput(c.request_state.consumed);
+                c.request_state.consumed = 0;
+            }
+            while (true) {
+                const frame = ws.parseWithLimit(
+                    c.transport.input.items,
+                    c.server.config.ws_max_message_size,
+                ) catch |err| {
+                    c.endWs(if (err == error.MessageTooLarge) 1009 else 1002);
+                    break;
+                } orelse break;
+                ws.unmask(frame);
+                const handle: websocket_types.WsConn = .{
+                    .ptr = c,
+                    .vtable = &.{ .send = wsSend, .close = wsClose },
+                };
+                const action: FrameAction = switch (frame.opcode) {
+                    .close => try c.wsCloseFrame(frame, handle),
+                    .ping, .pong => try c.wsPingFrame(frame, handle),
+                    .text, .binary, .continuation => try c.wsDataFrame(frame, handle),
+                    else => unreachable,
+                };
+                if (action == .stop) {
+                    break;
+                }
+                if (action == .finish) {
+                    try c.flush();
+                    return;
+                }
+            }
+            try c.flush();
+            if (c.websocket.deadline != 0 and c.server.loop.now() >= c.websocket.deadline) {
+                c.close();
+            }
+            if (!c.transport.closing and !c.transport.receiving) {
+                try c.receive();
+            }
+            if (c.websocket.closing and c.websocket.deadline == 0 and !c.transport.sending) {
+                c.close();
+            }
+        }
+
+        fn wsCloseFrame(
+            c: *Connection,
+            frame: ws.Frame,
+            handle: websocket_types.WsConn,
+        ) !FrameAction {
+            ws.validateClose(frame.payload) catch |err| {
+                c.endWs(if (err == error.InvalidUtf8) 1007 else 1002);
+                return .stop;
+            };
+
+            const already_sent = c.websocket.closing;
+            c.websocket.closing = true;
+            c.websocket.deadline = 0;
+            if (!already_sent) {
+                try wire.appendFrame(
+                    c.allocator(),
+                    &c.transport.output,
+                    .close,
+                    frame.payload,
+                    c.server.config.ws_max_queue_size -| c.transport.tx.items.len,
+                );
+            }
+            c.websocket.handler.?(handle, .{ .opcode = .close, .data = frame.payload });
+            c.removeInput(frame.consumed);
+            return .stop;
+        }
+
+        fn wsPingFrame(
+            c: *Connection,
+            frame: ws.Frame,
+            handle: websocket_types.WsConn,
+        ) !FrameAction {
+            if (frame.opcode == .ping) {
+                try wire.appendFrame(
+                    c.allocator(),
+                    &c.transport.output,
+                    .pong,
+                    frame.payload,
+                    c.server.config.ws_max_queue_size -| c.transport.tx.items.len,
+                );
+            }
+            c.websocket.handler.?(handle, .{ .opcode = frame.opcode, .data = frame.payload });
+            c.removeInput(frame.consumed);
+            return .next;
+        }
+
+        // Terminal frame errors leave the bytes unconsumed; endWs closes the session instead.
+        fn wsDataFrame(
+            c: *Connection,
+            frame: ws.Frame,
+            handle: websocket_types.WsConn,
+        ) !FrameAction {
+            if (c.websocket.closing) {
+                c.removeInput(frame.consumed);
+                return .next;
+            }
+            if ((frame.opcode == .continuation) != (c.websocket.fragment_opcode != null)) {
+                c.endWs(1002);
+                return .stop;
+            }
+
+            const opcode = c.websocket.fragment_opcode orelse frame.opcode;
+            if (opcode == .text and (!c.websocket.utf8.feed(frame.payload) or (frame.final and
+                c.websocket.utf8.remaining != 0)))
+            {
+                c.endWs(1007);
+                return .stop;
+            }
+            const remaining_message_bytes = c.server.config.ws_max_message_size -|
+                c.websocket.fragments.items.len;
+            if (frame.payload.len > remaining_message_bytes) {
+                c.endWs(1009);
+                return .stop;
+            }
+            if (c.websocket.fragment_opcode != null or !frame.final) {
+                try c.websocket.fragments.appendSlice(c.allocator(), frame.payload);
+                c.websocket.fragment_opcode = opcode;
+                if (!frame.final) {
+                    c.removeInput(frame.consumed);
+                    return .next;
+                }
+            }
+
+            const message: websocket_types.WsMessage = .{
+                .opcode = opcode,
+                .data = if (c.websocket.fragment_opcode != null)
+                    c.websocket.fragments.items
+                else
+                    frame.payload,
+            };
+            if (c.request_state.response.blocking_ws != null) {
+                try c.startWsWork(message);
+            } else {
+                c.websocket.handler.?(handle, message);
+            }
+            c.websocket.fragments.clearRetainingCapacity();
+            c.websocket.fragment_opcode = null;
+            c.websocket.utf8 = .{};
+            if (c.worker.active) {
+                c.removeInput(frame.consumed);
+                return .finish;
+            }
+            c.removeInput(frame.consumed);
+            return .next;
+        }
+
+        fn sseSend(ptr: *anyopaque, event: []const u8, data: []const u8) void {
+            const c: *Connection = @ptrCast(@alignCast(ptr));
+            if (c.transport.closing or c.sse.finished) {
+                return;
+            }
+            var encoded: std.ArrayListUnmanaged(u8) = .empty;
+            defer encoded.deinit(c.allocator());
+            wire.appendSse(c.allocator(), &encoded, event, data) catch |err| {
+                c.closeWithError(err);
+                return;
+            };
+            if (encoded.items.len > 64 * 1024 -| c.transport.output.items.len) {
+                c.closeWithError(error.SseOutputLimit);
+                return;
+            }
+            wire.appendChunk(c.allocator(), &c.transport.output, encoded.items) catch |err| {
+                c.closeWithError(err);
+            };
+        }
+
+        fn sseTick(ptr: *anyopaque, ms: u32) void {
+            const c: *Connection = @ptrCast(@alignCast(ptr));
+            c.sse.tick = ms;
+        }
+
+        fn sseClose(ptr: *anyopaque) void {
+            const c: *Connection = @ptrCast(@alignCast(ptr));
+            c.sse.finished = true;
+        }
+
+        fn pumpSse(c: *Connection) !void {
+            if (c.sse.finished) {
+                if (c.stream_done) {
+                    try c.finish();
+                    return;
+                }
+                try wire.finishChunks(c.allocator(), &c.transport.output);
+                c.stream_done = true;
+                try c.flush();
+                return;
+            }
+            c.sse.due = 0;
+            const keep = c.request_state.response.sse_handler.?(.{
+                .ptr = c,
+                .vtable = &.{ .send = sseSend, .set_tick = sseTick, .close = sseClose },
+            });
+            if (c.transport.closing) {
+                return;
+            }
+            if (!keep or c.sse.finished) {
+                c.sse.finished = true;
+                try wire.finishChunks(c.allocator(), &c.transport.output);
+                c.stream_done = true;
+            } else if (c.transport.output.items.len == 0 and c.sse.tick != 0) {
+                c.sse.due = c.server.loop.now() + @as(u64, c.sse.tick) * 1_000_000;
+            }
+            try c.flush();
+        }
+
+        fn startProxy(c: *Connection, proxy_options: routing.ProxyOptions) !void {
+            c.mode = .proxy;
+            c.request_state.keep_alive = false;
+            c.upstream.deadline = if (proxy_options.timeout_ms == 0)
+                null
+            else
+                c.server.loop.now() + @as(u64, proxy_options.timeout_ms) * 1_000_000;
+            if (c.options().deadline) |deadline| {
+                c.upstream.deadline = if (c.upstream.deadline) |proxy_deadline|
+                    @min(deadline, proxy_deadline)
+                else
+                    deadline;
+            }
+            c.upstream.request = try proxy.buildRequest(
+                c.request_state.arena.allocator(),
+                c.request_state.request.?,
+            );
+            const family = proxy_options.address.family();
+            c.upstream.handle = c.server.loop.openStream(family) catch |err| {
+                c.recordError(err);
+                try c.fail(.bad_gateway);
+                return;
+            };
+            _ = c.server.loop.connect(
+                c.upstream.handle.?,
+                proxy_options.address,
+                .{ .tag = @intFromPtr(c), .deadline = c.upstream.deadline },
+            ) catch |err| {
+                c.recordError(err);
+                c.closeHandle(&c.upstream.handle);
+                try c.fail(.bad_gateway);
+                return;
+            };
+            c.transport.pending += 1;
+        }
+
+        fn proxyReceive(c: *Connection) !void {
+            _ = try c.server.loop.recv(
+                c.upstream.handle.?,
+                &c.transport.response_buffer,
+                .{ .tag = @intFromPtr(c), .deadline = c.upstream.deadline },
+            );
+            c.transport.pending += 1;
+        }
+
+        fn completed(c: *Connection, result: t.Completion) !void {
+            if (result.kind == .work) {
+                return c.completeWorker(result);
+            }
+            if (result.kind == .close) {
+                result.check() catch |err| c.recordError(err);
+                return;
+            }
+            if (c.transport.closing) {
+                if (result.opened) |h| {
+                    c.file.handle = h;
+                    c.closeHandle(&c.file.handle);
+                }
+                return;
+            }
+
+            const is_upstream = if (c.upstream.handle) |h|
+                h.index == result.handle.index and h.generation == result.handle.generation
+            else
+                false;
+            if (is_upstream) {
+                return c.completeProxy(result);
+            }
+            return c.completeClient(result);
+        }
+
+        fn completeClient(c: *Connection, result: t.Completion) !void {
+            if (result.status != .ok and !(result.kind == .read and result.status == .eof)) {
+                result.check() catch |err| c.recordError(err);
+                if (result.kind == .open and result.status != .timed_out and
+                    result.status != .canceled)
+                {
+                    try c.fail(.not_found);
+                    return;
+                }
+                c.close();
+                return;
+            }
+            switch (result.kind) {
+                .recv => {
+                    c.transport.receiving = false;
+                    if (result.bytes == 0) {
+                        c.close();
+                        return;
+                    }
+                    if (c.mode == .sse) {
+                        c.close();
+                        return;
+                    }
+                    if (c.mode == .reading and c.needsRequestObservation()) {
+                        c.request_state.observation.start(
+                            c.server.loop.now() / 1_000_000,
+                            c.server.config.metrics,
+                        );
+                    }
+                    try c.transport.input.appendSlice(
+                        c.allocator(),
+                        c.transport.scratch[0..result.bytes],
+                    );
+                    if (c.mode == .websocket) {
+                        try c.processWs();
+                    } else {
+                        try c.process();
+                    }
+                },
+                .send => {
+                    c.transport.sending = false;
+                    c.transport.tx.clearRetainingCapacity();
+                    try c.afterSend();
+                },
+                .open => {
+                    c.file.handle = result.opened orelse return error.MissingFile;
+                    _ = try c.server.loop.stat(c.file.handle.?, c.options());
+                    c.transport.pending += 1;
+                },
+                .stat => {
+                    if (result.file_info.kind != .file) {
+                        c.closeHandle(&c.file.handle);
+                        try c.fail(.not_found);
+                        return;
+                    }
+                    c.file.size = result.file_info.size;
+                    c.file.offset = 0;
+                    try c.headers(c.request_state.response, c.file.size, false);
+                    try c.flush();
+                },
+                .read => {
+                    if (result.bytes == 0 or result.bytes > c.file.size - c.file.offset) {
+                        c.close();
+                        return;
+                    }
+                    c.file.offset += result.bytes;
+                    try c.transport.output.appendSlice(
+                        c.allocator(),
+                        c.transport.response_buffer[0..result.bytes],
+                    );
+                    try c.flush();
+                },
+                else => unreachable,
+            }
+        }
+
+        fn completeWorker(c: *Connection, result: t.Completion) !void {
+            c.worker.active = false;
+            c.worker.id = null;
+            // A callback can report a specific failure even after cancellation was requested.
+            const callback_failed = c.recordHandlerFailure();
+            result.check() catch |err| c.recordError(err);
+            if (c.transport.closing or result.status != .ok) {
+                // A completed callback can return a stream after cancellation.
+                // Retain it for releaseRequest so its close hook still runs once.
+                if (c.worker.kind == .http) {
+                    c.request_state.response = c.worker.response;
+                }
+                c.close();
+                return;
+            }
+            if (c.worker.kind == .websocket) {
+                c.worker.kind = .http;
+                if (callback_failed) {
+                    c.endWs(1011);
+                } else {
+                    try wsSend(c, .text, c.worker.result);
+                }
+                c.worker.arena.?.deinit();
+                c.worker.arena = null;
+                try c.flush();
+                try c.processWs();
+            } else {
+                try c.respond(c.worker.response);
+            }
+            return;
+        }
+
+        fn completeProxy(c: *Connection, result: t.Completion) !void {
+            if (result.status != .ok and result.status != .eof) {
+                result.check() catch |err| c.recordError(err);
+                c.closeHandle(&c.upstream.handle);
+                try c.fail(if (result.status == .timed_out) .gateway_timeout else .bad_gateway);
+                return;
+            }
+            switch (result.kind) {
+                .connect => {
+                    _ = try c.server.loop.sendAll(
+                        c.upstream.handle.?,
+                        c.upstream.request,
+                        .{ .tag = @intFromPtr(c), .deadline = c.upstream.deadline },
+                    );
+                    c.transport.pending += 1;
+                },
+                .send => try c.proxyReceive(),
+                .recv => {
+                    const limit = c.request_state.entry.?.proxy.?.max_response_bytes;
+                    if (result.bytes > limit -| c.upstream.input.items.len) {
+                        c.recordError(error.UpstreamResponseTooLarge);
+                        c.closeHandle(&c.upstream.handle);
+                        try c.fail(.bad_gateway);
+                        return;
+                    }
+                    try c.upstream.input.appendSlice(
+                        c.allocator(),
+                        c.transport.response_buffer[0..result.bytes],
+                    );
+                    const done = framing.complete(
+                        c.upstream.input.items,
+                        result.status == .eof or result.bytes == 0,
+                        c.request_state.request.?.method == .HEAD,
+                    ) catch |err| {
+                        c.recordError(err);
+                        c.closeHandle(&c.upstream.handle);
+                        try c.fail(.bad_gateway);
+                        return;
+                    };
+                    if (done) {
+                        c.closeHandle(&c.upstream.handle);
+                        const forwarded = proxy.forwardResponse(
+                            c.request_state.arena.allocator(),
+                            c.upstream.input.items,
+                        ) catch |err| {
+                            c.recordError(err);
+                            try c.fail(.bad_gateway);
+                            return;
+                        };
+                        c.mode = .response;
+                        c.request_state.observation.status = finalProxyStatus(
+                            c.upstream.input.items,
+                        );
+                        try c.transport.output.appendSlice(c.allocator(), forwarded);
+                        try c.flush();
+                    } else {
+                        try c.proxyReceive();
+                    }
+                },
+                else => unreachable,
+            }
+            return;
+        }
+    };
+
+    fn init(self: *Self, config: config_types.Config) !void {
+        self.* = .{
+            .config = config,
+            .loop = undefined,
+            .budget = .{ .backing = config.gpa, .limit = config.max_memory_bytes },
+            .router = undefined,
+            .admission = .{
+                .max_inflight = config.max_inflight_requests,
+                .max_websockets = config.max_websocket_connections,
+                .max_per_second = config.max_requests_per_second,
+            },
+        };
+        self.router = try routing.Router.init(self.budget.allocator(), config.routes);
+        errdefer self.router.deinit();
+        try self.loop.init(io.mem.page_allocator.allocator(), try loopOptions(config));
+        errdefer self.loop.deinit() catch
+            @panic("initialized empty server loop could not be released");
+        self.listener = try self.loop.listen(config.address, .{ .backlog = 256 });
+    }
+
+    fn accept(self: *Self) !void {
+        if (self.draining or self.accepting or
+            self.connections.items.len >= self.config.max_connections or
+            self.loop.now() < self.retry_accept)
+        {
+            return;
+        }
+        _ = try self.loop.accept(self.listener.?, .{});
+        self.accepting = true;
+        self.listener_pending += 1;
+    }
+
+    fn beginDrain(self: *Self, immediate: bool) void {
+        if (!self.draining) {
+            self.draining = true;
+            const shutdown_timeout_ns = @as(u64, self.config.shutdown_timeout_ms) * 1_000_000;
+            self.drain_until = self.loop.now() + shutdown_timeout_ns;
+            if (self.config.control) |control| {
+                control.state.store(.draining, .release);
+            }
+            if (self.listener) |h| {
+                self.loop.close(h, .{}) catch |err| if (err != error.NativeFailure) {
+                    @panic("invalid listener");
+                };
+                self.listener = null;
+                self.listener_pending += 1;
+            }
+        }
+        for (self.connections.items) |c| {
+            if (immediate or c.request_state.request == null) {
+                c.close();
+            }
+        }
+    }
+
+    fn run(self: *Self) !void {
+        if (self.config.ready) |callback| {
+            callback(try self.loop.localAddress(self.listener.?));
+        }
+        try self.accept();
+        var failure: ?io.Error = null;
+        var poll_recovery: PollRecovery = .{};
+        while (!self.draining or self.connections.items.len != 0 or self.listener_pending != 0) {
+            if (self.config.control) |control| {
+                switch (control.command.load(.acquire)) {
+                    .none => {},
+                    .shutdown => self.beginDrain(false),
+                    .close => self.beginDrain(true),
+                }
+            }
+            if (self.draining and self.loop.now() >= self.drain_until) {
+                self.beginDrain(true);
+            }
+            const memory_pressure = self.budget.isUnderPressure();
+            for (self.connections.items) |c| {
+                // Pending receives use scratch, not idle arena storage. A
+                // parsed request or worker still pins its arena until finish.
+                if (memory_pressure and !c.transport.closing and c.mode == .reading and
+                    c.request_state.request == null and !c.worker.active)
+                {
+                    _ = c.request_state.arena.reset(.free_all);
+                }
+                if (!c.transport.closing and c.mode == .sse and c.sse.due != 0 and
+                    self.loop.now() >= c.sse.due)
+                {
+                    c.pumpSse() catch |err| c.closeWithError(err);
+                }
+                if (!c.transport.closing and c.mode == .websocket and c.websocket.deadline != 0 and
+                    self.loop.now() >= c.websocket.deadline)
+                {
+                    c.close();
+                }
+            }
+            var results: [128]t.Completion = undefined;
+            const count = self.loop.poll(
+                &results,
+                .{ .until = self.loop.now() + 20_000_000 },
+            ) catch |err| {
+                const detail = self.loop.failure();
+                failure = err;
+                self.beginDrain(true);
+                poll_recovery.onFailure(.running, err, detail, self.config.on_diagnostic);
+                continue;
+            };
+            poll_recovery = .{};
+            for (results[0..count]) |result| {
+                if (result.tag == 0) {
+                    self.listener_pending -= 1;
+                    if (result.kind == .accept) {
+                        self.accepting = false;
+                        if (result.accepted) |h| {
+                            const c = self.budget.allocator().create(Connection) catch {
+                                self.loop.close(h, .{}) catch |err|
+                                    if (err != error.NativeFailure) {
+                                        return err;
+                                    };
+                                self.listener_pending += 1;
+                                continue;
+                            };
+                            c.* = .{
+                                .server = self,
+                                .peer = result.peer,
+                                .transport = .{ .handle = h },
+                                .request_state = .{
+                                    .arena = std.heap.ArenaAllocator.init(self.budget.allocator()),
+                                },
+                            };
+                            self.connections.append(self.budget.allocator(), c) catch {
+                                self.budget.allocator().destroy(c);
+                                self.loop.close(h, .{}) catch |err|
+                                    if (err != error.NativeFailure) {
+                                        return err;
+                                    };
+                                self.listener_pending += 1;
+                                continue;
+                            };
+                            if (self.config.metrics) |collector| {
+                                collector.connectionOpened();
+                            }
+                            self.loop.noDelay(h, true) catch |err| {
+                                // TCP_NODELAY is optional; keep the usable connection and
+                                // record the failure.
+                                diagnostics.notify(self.config.on_diagnostic, .{
+                                    .event = .tcp_nodelay_failed,
+                                    .level = .warn,
+                                    .error_name = @errorName(err),
+                                    .native = if (self.loop.failure()) |detail|
+                                        detail.native
+                                    else
+                                        null,
+                                });
+                            };
+                            if (self.draining) {
+                                c.close();
+                            } else {
+                                c.receive() catch |err| c.closeWithError(err);
+                            }
+                        } else if (!self.draining) {
+                            self.retry_accept = self.loop.now() + @as(
+                                u64,
+                                self.config.accept_backoff_ms,
+                            ) * 1_000_000;
+                        }
+                    }
+                } else {
+                    const c: *Connection = @ptrFromInt(result.tag);
+                    c.transport.pending -= 1;
+                    c.completed(result) catch |err| c.closeWithError(err);
+                }
+            }
+            self.reap();
+            self.accept() catch |err| {
+                failure = err;
+                self.beginDrain(true);
+            };
+        }
+        if (self.config.control) |control| {
+            control.state.store(.stopped, .release);
+        }
+        if (failure) |err| {
+            return err;
+        }
+    }
+
+    fn reap(self: *Self) void {
+        var i: usize = 0;
+        while (i < self.connections.items.len) {
+            const c = self.connections.items[i];
+            if (!c.transport.closing or c.transport.pending != 0) {
+                i += 1;
+                continue;
+            }
+            c.releaseRequest(c.stream_end_on_close);
+            c.finishObservation(false);
+            if (c.worker.arena) |*arena| {
+                arena.deinit();
+            }
+            c.request_state.arena.deinit();
+            c.transport.input.deinit(c.allocator());
+            c.transport.output.deinit(c.allocator());
+            c.transport.tx.deinit(c.allocator());
+            c.websocket.fragments.deinit(c.allocator());
+            c.upstream.input.deinit(c.allocator());
+            if (self.config.metrics) |collector| {
+                collector.connectionClosed();
+            }
+            _ = self.connections.swapRemove(i);
+            self.budget.allocator().destroy(c);
+        }
+    }
+
+    fn deinit(self: *Self) void {
+        // Exceptional exits use the same retirement rule as graceful and forced shutdown.
+        self.beginDrain(true);
+        var poll_recovery: PollRecovery = .{};
+        while (self.connections.items.len != 0 or self.listener_pending != 0) {
+            var results: [128]t.Completion = undefined;
+            const count = self.loop.poll(&results, .forever) catch |err| {
+                poll_recovery.onFailure(
+                    .cleanup,
+                    err,
+                    self.loop.failure(),
+                    self.config.on_diagnostic,
+                );
+                continue;
+            };
+            poll_recovery = .{};
+            for (results[0..count]) |result| {
+                if (result.tag == 0) {
+                    self.listener_pending -= 1;
+                    if (result.accepted) |h| {
+                        self.loop.close(h, .{}) catch |err| if (err != error.NativeFailure) {
+                            @panic("invalid accepted handle");
+                        };
+                        self.listener_pending += 1;
+                    }
+                } else {
+                    const c: *Connection = @ptrFromInt(result.tag);
+                    c.transport.pending -= 1;
+                    c.completed(result) catch |err| c.closeWithError(err);
+                }
+            }
+            self.reap();
+        }
+        self.loop.deinit() catch @panic("unretired I/O resources");
+        self.connections.deinit(self.budget.allocator());
+        self.router.deinit();
+        std.debug.assert(self.budget.used == 0);
+        if (self.config.control) |control| {
+            control.state.store(.stopped, .release);
+        }
+    }
+};
+
+fn finalProxyStatus(bytes: []const u8) u16 {
+    // Framing has already validated every informational head and the final response, including
+    // each status line and its terminator.
+    var offset: usize = 0;
+    while (true) {
+        std.debug.assert(bytes.len >= offset + 12);
+        const digits = bytes[offset + 9 ..][0..3];
+        std.debug.assert(std.ascii.isDigit(digits[0]) and std.ascii.isDigit(digits[1]) and
+            std.ascii.isDigit(digits[2]));
+        const status = std.fmt.parseInt(u16, digits, 10) catch unreachable;
+        if (status >= 200) {
+            return status;
+        }
+        offset = (std.mem.indexOfPos(u8, bytes, offset, "\r\n\r\n") orelse unreachable) + 4;
+    }
+}
+
+test "proxy observation skips informational status heads" {
+    try std.testing.expectEqual(
+        @as(u16, 201),
+        finalProxyStatus("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\ncontent-length: 0\r\n\r\n"),
+    );
+}
+
+test "chunked body allocation failure returns 503 and size rejection returns 413" {
+    const allocator = std.testing.allocator;
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+    });
+    defer server.deinit();
+
+    const head = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const parsed = http.parseHeadWithLimit(head, 5);
+    try std.testing.expect(parsed == .request);
+
+    const cases = [_]struct {
+        limit: usize,
+        status: std.http.Status,
+        error_name: ?[]const u8,
+    }{
+        .{ .limit = 4, .status = .payload_too_large, .error_name = null },
+        .{ .limit = 5, .status = .service_unavailable, .error_name = "OutOfMemory" },
+    };
+    for (cases) |scenario| {
+        server.config.max_body_size = scenario.limit;
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        var connection: Server.Connection = .{
+            .server = &server,
+            // Hold writes in the output queue without submitting native I/O.
+            .transport = .{ .handle = null, .sending = true },
+            .request_state = .{
+                .arena = std.heap.ArenaAllocator.init(failing.allocator()),
+                .request = parsed.request,
+            },
+        };
+        defer connection.request_state.arena.deinit();
+        defer connection.transport.input.deinit(connection.allocator());
+        defer connection.transport.output.deinit(connection.allocator());
+        try connection.transport.input.appendSlice(
+            connection.allocator(),
+            "5\r\nhello\r\n0\r\n\r\n",
+        );
+
+        try std.testing.expect(!try connection.readBody());
+
+        try std.testing.expectEqual(scenario.status, connection.request_state.response.status);
+        const observed_error = connection.request_state.observation.error_name;
+        if (scenario.error_name) |name| {
+            try std.testing.expect(observed_error != null);
+            try std.testing.expectEqualStrings(name, observed_error.?);
+        } else {
+            try std.testing.expectEqual(null, observed_error);
+        }
+        try std.testing.expect(connection.transport.output.items.len != 0);
+    }
+}
+
+test "websocket upgrade separates allocation failure and preserves the first error" {
+    const handlers = struct {
+        fn ignore(_: websocket_types.WsConn, _: websocket_types.WsMessage) void {}
+    };
+    const allocator = std.testing.allocator;
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+    });
+    defer server.deinit();
+
+    const valid = "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    const cases = [_]struct {
+        input: []const u8,
+        status: std.http.Status,
+        cause: anyerror,
+    }{
+        .{
+            .input = "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+            .status = .bad_request,
+            .cause = error.InvalidHandshake,
+        },
+        .{ .input = valid, .status = .service_unavailable, .cause = error.OutOfMemory },
+    };
+    for (cases) |scenario| {
+        const parsed = http.parse(scenario.input);
+        try std.testing.expect(parsed == .request);
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        var connection: Server.Connection = .{
+            .server = &server,
+            .transport = .{ .handle = null, .sending = true },
+            .request_state = .{
+                .arena = std.heap.ArenaAllocator.init(failing.allocator()),
+                .request = parsed.request,
+            },
+        };
+        defer connection.request_state.arena.deinit();
+        defer connection.transport.output.deinit(connection.allocator());
+        connection.request_state.observation.start(0, null);
+
+        try connection.startWebSocket(response_types.Response.upgrade(handlers.ignore));
+        connection.closeWithError(error.SecondaryFailure);
+        const event = connection.request_state.observation.finish(1, false).?;
+
+        try std.testing.expectEqual(@intFromEnum(scenario.status), event.status);
+        try std.testing.expectEqualStrings(@errorName(scenario.cause), event.error_name.?);
+        try std.testing.expect(connection.transport.closing);
+    }
+}
+
+test "handler failures keep the original error in server observations only" {
+    const handlers = struct {
+        fn route(_: *context_types.Context) !response_types.Response {
+            return error.InternalRouteFailure;
+        }
+
+        fn missing(_: *context_types.Context) !response_types.Response {
+            return error.InternalFallbackFailure;
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    var collector: @import("metrics.zig").Collector = .{};
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+        .metrics = &collector,
+        .not_found = handlers.missing,
+    });
+    defer server.deinit();
+
+    const parsed = http.parse("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    try std.testing.expect(parsed == .request);
+    const cases = [_]struct { entry: ?routing.Entry, cause: anyerror }{
+        .{
+            .entry = .{ .method = .GET, .handler = handlers.route },
+            .cause = error.InternalRouteFailure,
+        },
+        .{ .entry = null, .cause = error.InternalFallbackFailure },
+    };
+    for (cases) |scenario| {
+        var connection: Server.Connection = .{
+            .server = &server,
+            .transport = .{ .handle = null, .sending = true },
+            .request_state = .{
+                .arena = std.heap.ArenaAllocator.init(allocator),
+                .request = parsed.request,
+                .entry = scenario.entry,
+            },
+        };
+        defer connection.request_state.arena.deinit();
+        defer connection.transport.output.deinit(connection.allocator());
+
+        const response = try connection.callHandler();
+        try connection.respond(response);
+
+        const error_name = @errorName(scenario.cause);
+        try std.testing.expectEqual(.internal_server_error, response.status);
+        try std.testing.expectEqualStrings("application/json", response.content_type);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, error_name) == null);
+        const payload = try std.json.parseFromSlice(
+            struct { code: []const u8, message: []const u8 },
+            allocator,
+            response.body,
+            .{},
+        );
+        defer payload.deinit();
+        try std.testing.expectEqualStrings("internal_server_error", payload.value.code);
+        try std.testing.expectEqualStrings("Internal server error", payload.value.message);
+
+        const observed_error = connection.request_state.observation.error_name;
+        try std.testing.expect(observed_error != null);
+        try std.testing.expectEqualStrings(error_name, observed_error.?);
+    }
+    try std.testing.expectEqual(cases.len, collector.total_errors.load(.monotonic));
+}
+
+test "worker completion publishes callback and operation errors on the loop" {
+    const allocator = std.testing.allocator;
+    var collector: @import("metrics.zig").Collector = .{};
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+        .metrics = &collector,
+    });
+    defer server.deinit();
+
+    const cases = [_]struct {
+        status: t.Status,
+        expected: anyerror,
+        callback_error: ?anyerror = null,
+        earlier_error: ?anyerror = null,
+        websocket: bool = false,
+    }{
+        .{ .status = .timed_out, .expected = error.TimedOut },
+        .{ .status = .failed, .expected = error.NativeFailure },
+        .{
+            .status = .ok,
+            .expected = error.MessageHandlerFailure,
+            .callback_error = error.MessageHandlerFailure,
+            .websocket = true,
+        },
+        .{
+            .status = .canceled,
+            .expected = error.RequestHandlerFailure,
+            .callback_error = error.RequestHandlerFailure,
+        },
+        .{
+            .status = .canceled,
+            .expected = error.EarlierFailure,
+            .callback_error = error.RequestHandlerFailure,
+            .earlier_error = error.EarlierFailure,
+        },
+    };
+    for (cases) |scenario| {
+        var connection: Server.Connection = .{
+            .server = &server,
+            .mode = if (scenario.websocket) .websocket else .reading,
+            .transport = .{ .handle = null, .sending = true, .receiving = true },
+            .request_state = .{ .arena = std.heap.ArenaAllocator.init(allocator) },
+            .worker = .{
+                .active = true,
+                .kind = if (scenario.websocket) .websocket else .http,
+                .failure = scenario.callback_error,
+                .arena = if (scenario.websocket) std.heap.ArenaAllocator.init(allocator) else null,
+            },
+        };
+        defer connection.request_state.arena.deinit();
+        defer connection.transport.output.deinit(connection.allocator());
+        defer {
+            if (connection.worker.arena) |*arena| {
+                arena.deinit();
+            }
+        }
+        connection.request_state.observation.start(0, &collector);
+        if (scenario.earlier_error) |err| {
+            connection.closeWithError(err);
+        }
+
+        try connection.completed(.{
+            .id = null,
+            .handle = t.invalid_handle,
+            .kind = .work,
+            .status = scenario.status,
+            .failure = if (scenario.status == .failed) .{ .kind = error.NativeFailure } else null,
+        });
+        const event = connection.request_state.observation.finish(1, false).?;
+        try std.testing.expectEqualStrings(@errorName(scenario.expected), event.error_name.?);
+        try std.testing.expect(!connection.worker.active and connection.worker.failure == null);
+        if (scenario.websocket) {
+            try std.testing.expect(connection.websocket.closing);
+            try std.testing.expectEqualSlices(
+                u8,
+                &.{ 0x88, 2, 0x03, 0xf3 },
+                connection.transport.output.items,
+            );
+        } else {
+            try std.testing.expect(connection.transport.closing);
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 3), collector.total_errors.load(.monotonic));
+}
+
+test "stream close distinguishes delivery, interruption, and server output failure" {
+    const Stream = response_types.Stream;
+    const Probe = struct {
+        producer_fails: bool,
+        ends: usize = 0,
+        end: ?Stream.End = null,
+
+        fn next(raw: *anyopaque, writer: *response_types.StreamWriter) anyerror!void {
+            const probe: *const @This() = @ptrCast(@alignCast(raw));
+            if (probe.producer_fails) {
+                return error.ProducerFailure;
+            }
+            try writer.writeAll("chunk");
+        }
+
+        fn close(raw: *anyopaque, end: Stream.End) void {
+            const probe: *@This() = @ptrCast(@alignCast(raw));
+            probe.ends += 1;
+            probe.end = end;
+        }
+    };
+    const allocator = std.testing.allocator;
+    const cases = [_]struct {
+        end: Stream.End,
+        cause: ?[]const u8 = null,
+        deny_output: bool = false,
+        producer_fails: bool = false,
+    }{
+        .{ .end = .complete },
+        .{ .end = .cancelled, .cause = "TimedOut" },
+        .{ .end = .failed, .cause = "OutOfMemory", .deny_output = true },
+        .{ .end = .failed, .cause = "ProducerFailure", .producer_fails = true },
+    };
+    for (cases) |scenario| {
+        var probe: Probe = .{ .producer_fails = scenario.producer_fails };
+        var server: Server = undefined;
+        try server.init(.{
+            .gpa = allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{},
+            .executor = .disabled,
+            .max_connections = 1,
+        });
+        defer server.deinit();
+
+        const gpa = server.budget.allocator();
+        const connection = try gpa.create(Server.Connection);
+        connection.* = .{
+            .server = &server,
+            .mode = .stream,
+            .stream_done = scenario.end == .complete,
+            .transport = .{ .handle = null, .sending = true },
+            .request_state = .{
+                .arena = std.heap.ArenaAllocator.init(gpa),
+                .response = .{ .stream = .{
+                    .state = &probe,
+                    .next = Probe.next,
+                    .close = Probe.close,
+                } },
+            },
+        };
+        server.connections.append(gpa, connection) catch |err| {
+            connection.request_state.arena.deinit();
+            gpa.destroy(connection);
+            return err;
+        };
+        if (scenario.deny_output) {
+            // Reject the first chunk allocation after the previous send has retired.
+            server.budget.limit = server.budget.used;
+        }
+
+        connection.completed(.{
+            .id = null,
+            .handle = t.invalid_handle,
+            .kind = .send,
+            .status = if (scenario.end == .cancelled) .timed_out else .ok,
+        }) catch |err| connection.closeWithError(err);
+        try std.testing.expect(connection.transport.closing);
+        if (scenario.end == .cancelled) {
+            connection.closeWithError(error.SecondaryFailure);
+        }
+        try std.testing.expectEqualDeep(
+            scenario.cause,
+            connection.request_state.observation.error_name,
+        );
+
+        const expected_before_reap: usize = if (scenario.end == .complete) 1 else 0;
+        try std.testing.expectEqual(expected_before_reap, probe.ends);
+
+        server.reap();
+        try std.testing.expectEqual(@as(usize, 0), server.connections.items.len);
+        try std.testing.expectEqual(@as(?Stream.End, scenario.end), probe.end);
+        try std.testing.expectEqual(@as(usize, 1), probe.ends);
+    }
+}
+
+test "request deadlines remain active without metrics or lifecycle callbacks" {
+    var application_state: u32 = 42;
+    var limiter: @import("../middleware/rate_limit.zig").RateLimitState = .{};
+    var request_ids: @import("../middleware/logging.zig").RequestIds = .{};
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .application_state = &application_state,
+        .rate_limit_state = &limiter,
+        .request_ids = &request_ids,
+        .executor = .disabled,
+        .max_connections = 2,
+        .idle_timeout_ms = 5000,
+        .request_timeout_ms = 50,
+    });
+    defer server.deinit();
+    var connection: Server.Connection = .{
+        .server = &server,
+        .transport = .{ .handle = null },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
+    };
+    defer connection.request_state.arena.deinit();
+    defer connection.transport.input.deinit(connection.allocator());
+    defer connection.finishObservation(false);
+    try connection.transport.input.appendSlice(
+        connection.allocator(),
+        "GET /clock HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    try std.testing.expect(try connection.readHead());
+    const ctx = connection.context();
+    try std.testing.expect(ctx.application_state.? == @as(*anyopaque, &application_state));
+    try std.testing.expect(ctx.rate_limit_state.? == &limiter);
+    try std.testing.expect(ctx.request_ids.? == &request_ids);
+    try std.testing.expect(connection.request_state.observation.active);
+    try std.testing.expectEqual(@as(u64, 0), connection.request_state.observation.id);
+    try std.testing.expectEqual(
+        @as(?u64, connection.request_state.observation.started_ms * 1_000_000 + 50_000_000),
+        connection.options().deadline,
+    );
+}
+
+test "request contexts and observations retain route templates without parameter values" {
+    const handler = struct {
+        fn handle(_: *context_types.Context) !response_types.Response {
+            return .{};
+        }
+    };
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{.{ .method = .GET, .path = "/users/:id", .handler = handler.handle }},
+        .executor = .disabled,
+        .max_connections = 2,
+    });
+    defer server.deinit();
+
+    for ([_][]const u8{
+        "GET /users/private-user?token=private-query HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "HEAD /users/private-user HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /missing/private-user HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    }, 0..) |request, index| {
+        var connection: Server.Connection = .{
+            .server = &server,
+            .transport = .{ .handle = null },
+            .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
+        };
+        defer connection.request_state.arena.deinit();
+        defer connection.transport.input.deinit(connection.allocator());
+        defer connection.finishObservation(false);
+        try connection.transport.input.appendSlice(connection.allocator(), request);
+        try std.testing.expect(try connection.readHead());
+        const ctx = connection.context();
+        const expected = if (index == 2) "(unmatched)" else "/users/:id";
+        try std.testing.expectEqualStrings(expected, ctx.route_path orelse "(unmatched)");
+        const observation = &connection.request_state.observation;
+        try std.testing.expectEqualStrings(expected, observation.path[0..observation.path_len]);
+    }
+}
+
+test "poll recovery caps delays without overflowing and resets after success" {
+    var recovery: PollRecovery = .{};
+    try std.testing.expectEqual(@as(u32, 1), recovery.nextDelayMs());
+    try std.testing.expectEqual(@as(u32, 2), recovery.nextDelayMs());
+    for (0..32) |_| {
+        const delay_ms = recovery.nextDelayMs();
+        try std.testing.expect(delay_ms > 0 and delay_ms <= 1000);
+    }
+    try std.testing.expectEqual(@as(u32, 1000), recovery.nextDelayMs());
+
+    recovery.attempts = std.math.maxInt(u32);
+    try std.testing.expectEqual(@as(u32, 1000), recovery.nextDelayMs());
+    try std.testing.expectEqual(std.math.maxInt(u32), recovery.attempts);
+
+    recovery = .{};
+    try std.testing.expectEqual(@as(u32, 1), recovery.nextDelayMs());
+}
+
+test "server cleanup retains owned state across a poll failure and finishes retirement" {
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 2,
+    });
+    var initialized = true;
+    defer {
+        if (initialized) {
+            server.deinit();
+        }
+    }
+
+    const allocator = server.budget.allocator();
+    const connection = try allocator.create(Server.Connection);
+    connection.* = .{
+        .server = &server,
+        .transport = .{ .handle = null },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(allocator) },
+    };
+    server.connections.append(allocator, connection) catch |err| {
+        allocator.destroy(connection);
+        return err;
+    };
+    server.beginDrain(true);
+
+    const Driver = @TypeOf(server.loop.driver);
+    const PollFault = struct {
+        server: *Server,
+        original: Driver,
+        calls: usize = 0,
+        retained: bool = false,
+
+        fn poll(
+            context: *anyopaque,
+            _: []io.testing.protocol.Event,
+            _: ?u64,
+        ) io.testing.errors.Outcome(usize) {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            self.retained = self.server.connections.items.len == 1 and
+                self.server.listener_pending != 0 and self.server.budget.used != 0;
+            // Only this poll uses the injected context; restore native controls
+            // before the recovery path resumes polling and releasing resources.
+            self.server.loop.driver = self.original;
+            return .{ .failure = .{ .kind = error.NativeFailure } };
+        }
+    };
+    var fault: PollFault = .{ .server = &server, .original = server.loop.driver };
+    var vtable = server.loop.driver.vtable.*;
+    vtable.poll = PollFault.poll;
+    server.loop.driver.context = &fault;
+    server.loop.driver.vtable = &vtable;
+
+    server.deinit();
+    initialized = false;
+    try std.testing.expectEqual(@as(usize, 1), fault.calls);
+    try std.testing.expect(fault.retained);
+    try std.testing.expectEqual(@as(usize, 0), server.budget.used);
+    try std.testing.expectEqual(@as(usize, 0), server.listener_pending);
+}
