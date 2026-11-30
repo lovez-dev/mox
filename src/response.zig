@@ -212,7 +212,8 @@ pub fn problem(
 
 /// Options for constructing a Set-Cookie header.
 pub const CookieOptions = struct {
-    /// Cookie path, defaulting to /.
+    /// Cookie path, defaulting to /. Empty omits the attribute.
+    /// Only printable ASCII other than semicolon is accepted.
     path: []const u8 = "/",
 
     /// Set the HTTPS-only Secure flag.
@@ -230,6 +231,10 @@ pub const CookieOptions = struct {
 
 /// Build a set-cookie response header using gpa. With ctx.gpa, the request arena
 /// owns its value; freeing it before transmission would leave a dangling header.
+/// Names must be nonempty tokens; values must contain only cookie-octets,
+/// optionally enclosed in double quotes. Invalid input returns InvalidCookieName,
+/// InvalidCookieValue, InvalidCookiePath, or InvalidSameSite before allocation.
+///
 /// Allocate the header array with ctx.gpa as well, since respond reads it after return:
 ///
 ///     const header = try mox.response.setCookieHeader(ctx.gpa, "session", token, .{});
@@ -242,6 +247,41 @@ pub fn setCookieHeader(
     value: []const u8,
     opts: CookieOptions,
 ) !Header {
+    if (name.len == 0) {
+        return error.InvalidCookieName;
+    }
+    for (name) |byte| {
+        switch (byte) {
+            'a'...'z', 'A'...'Z', '0'...'9' => {},
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => {},
+            else => return error.InvalidCookieName,
+        }
+    }
+
+    // Quotes delimit cookie-octets; they do not allow extra characters inside.
+    const cookie_value = if (value.len >= 2 and value[0] == '"' and value[value.len - 1] == '"')
+        value[1 .. value.len - 1]
+    else
+        value;
+    for (cookie_value) |byte| {
+        switch (byte) {
+            0x21, 0x23...0x2b, 0x2d...0x3a, 0x3c...0x5b, 0x5d...0x7e => {},
+            else => return error.InvalidCookieValue,
+        }
+    }
+    for (opts.path) |byte| {
+        if (byte < 0x20 or byte >= 0x7f or byte == ';') {
+            return error.InvalidCookiePath;
+        }
+    }
+    if (opts.same_site.len > 0 and
+        !std.mem.eql(u8, opts.same_site, "Strict") and
+        !std.mem.eql(u8, opts.same_site, "Lax") and
+        !std.mem.eql(u8, opts.same_site, "None"))
+    {
+        return error.InvalidSameSite;
+    }
+
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(gpa);
     try buf.appendSlice(gpa, name);
@@ -281,4 +321,207 @@ test "Response.redirect generates a Location header" {
     try std.testing.expectEqual(@as(usize, 1), r.headers.len);
     try std.testing.expectEqualStrings("location", r.headers[0].name);
     try std.testing.expectEqualStrings("/new-path", r.headers[0].value);
+}
+
+test "setCookieHeader serializes a cookie with default options" {
+    const header = try setCookieHeader(std.testing.allocator, "session", "abc+123/==", .{});
+    defer std.testing.allocator.free(header.value);
+
+    try std.testing.expectEqualStrings("set-cookie", header.name);
+    try std.testing.expectEqualStrings(
+        "session=abc+123/==; Path=/; HttpOnly; SameSite=Lax",
+        header.value,
+    );
+}
+
+test "setCookieHeader preserves valid token names and explicit options" {
+    const header = try setCookieHeader(
+        std.testing.allocator,
+        "!#$%&'*+-.^_`|~09AZaz",
+        "token=:[]?@{}",
+        .{
+            .path = "/account settings,version=1",
+            .secure = true,
+            .http_only = false,
+            .same_site = "Strict",
+            .max_age = 3600,
+        },
+    );
+    defer std.testing.allocator.free(header.value);
+
+    try std.testing.expectEqualStrings(
+        "!#$%&'*+-.^_`|~09AZaz=token=:[]?@{}; Path=/account settings,version=1" ++
+            "; Secure; SameSite=Strict; Max-Age=3600",
+        header.value,
+    );
+}
+
+test "setCookieHeader accepts quoted cookie values" {
+    const header = try setCookieHeader(std.testing.allocator, "session", "\"abc+123/==\"", .{});
+    defer std.testing.allocator.free(header.value);
+
+    try std.testing.expectEqualStrings(
+        "session=\"abc+123/==\"; Path=/; HttpOnly; SameSite=Lax",
+        header.value,
+    );
+}
+
+test "setCookieHeader accepts SameSite None" {
+    const header = try setCookieHeader(
+        std.testing.allocator,
+        "session",
+        "token",
+        .{ .secure = true, .same_site = "None" },
+    );
+    defer std.testing.allocator.free(header.value);
+
+    try std.testing.expectEqualStrings(
+        "session=token; Path=/; Secure; HttpOnly; SameSite=None",
+        header.value,
+    );
+}
+
+test "setCookieHeader accepts empty values and omits empty optional attributes" {
+    const header = try setCookieHeader(
+        std.testing.allocator,
+        "session",
+        "",
+        .{ .path = "", .http_only = false, .same_site = "" },
+    );
+    defer std.testing.allocator.free(header.value);
+
+    try std.testing.expectEqualStrings("session=", header.value);
+}
+
+test "setCookieHeader rejects empty and non-token cookie names" {
+    try std.testing.expectError(
+        error.InvalidCookieName,
+        setCookieHeader(std.testing.allocator, "", "token", .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidCookieName,
+        setCookieHeader(std.testing.allocator, "session; Secure", "token", .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidCookieName,
+        setCookieHeader(std.testing.allocator, "session=value", "token", .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidCookieName,
+        setCookieHeader(std.testing.allocator, "session name", "token", .{}),
+    );
+}
+
+test "setCookieHeader rejects semicolons in cookie values" {
+    try std.testing.expectError(
+        error.InvalidCookieValue,
+        setCookieHeader(std.testing.allocator, "session", "token; Domain=example.com", .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidCookieValue,
+        setCookieHeader(std.testing.allocator, "session", "\"token; Secure\"", .{}),
+    );
+}
+
+test "setCookieHeader rejects invalid cookie value octets" {
+    try std.testing.expectError(
+        error.InvalidCookieValue,
+        setCookieHeader(std.testing.allocator, "session", "token value", .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidCookieValue,
+        setCookieHeader(std.testing.allocator, "session", "token,value", .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidCookieValue,
+        setCookieHeader(std.testing.allocator, "session", "token\\value", .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidCookieValue,
+        setCookieHeader(std.testing.allocator, "session", "token\r\n", .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidCookieValue,
+        setCookieHeader(std.testing.allocator, "session", "\"unterminated", .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidCookieValue,
+        setCookieHeader(std.testing.allocator, "session", "\x7f", .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidCookieValue,
+        setCookieHeader(std.testing.allocator, "session", "\x80", .{}),
+    );
+}
+
+test "setCookieHeader rejects semicolons in cookie paths" {
+    try std.testing.expectError(
+        error.InvalidCookiePath,
+        setCookieHeader(
+            std.testing.allocator,
+            "session",
+            "token",
+            .{ .path = "/; Domain=evil" },
+        ),
+    );
+}
+
+test "setCookieHeader rejects invalid cookie path bytes" {
+    try std.testing.expectError(
+        error.InvalidCookiePath,
+        setCookieHeader(
+            std.testing.allocator,
+            "session",
+            "token",
+            .{ .path = "/\r\nSecure" },
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidCookiePath,
+        setCookieHeader(
+            std.testing.allocator,
+            "session",
+            "token",
+            .{ .path = "/\x7f" },
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidCookiePath,
+        setCookieHeader(
+            std.testing.allocator,
+            "session",
+            "token",
+            .{ .path = "/\x80" },
+        ),
+    );
+}
+
+test "setCookieHeader rejects unsupported SameSite policies and injected attributes" {
+    try std.testing.expectError(
+        error.InvalidSameSite,
+        setCookieHeader(
+            std.testing.allocator,
+            "session",
+            "token",
+            .{ .same_site = "Lax; Secure" },
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidSameSite,
+        setCookieHeader(
+            std.testing.allocator,
+            "session",
+            "token",
+            .{ .same_site = "lax" },
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidSameSite,
+        setCookieHeader(
+            std.testing.allocator,
+            "session",
+            "token",
+            .{ .same_site = "invalid" },
+        ),
+    );
 }

@@ -29,10 +29,11 @@ pub const RateLimitOptions = struct {
 /// Do not copy or reset a state while it is borrowed.
 pub const RateLimitState = struct {
     const max_buckets = 1024;
+    const max_ip_len = 64;
 
     const Bucket = struct {
         policy: []const u8 = "",
-        ip: [64]u8 = undefined,
+        ip: [max_ip_len]u8 = undefined,
         ip_len: usize = 0,
         count: u32 = 0,
         window_start: u64 = 0,
@@ -79,10 +80,10 @@ pub const RateLimitState = struct {
         // Policy names have static storage; identities are copied before the request ends.
         bucket.* = .{
             .policy = policy,
-            .ip_len = @min(ip.len, bucket.ip.len),
+            .ip_len = ip.len,
             .window_start = now,
         };
-        @memcpy(bucket.ip[0..bucket.ip_len], ip[0..bucket.ip_len]);
+        @memcpy(bucket.ip[0..bucket.ip_len], ip);
         return bucket;
     }
 
@@ -112,8 +113,9 @@ pub const RateLimitState = struct {
 };
 
 /// Identical compile-time options share counters only within Config.rate_limit_state.
-/// A missing state returns 503. Forwarding headers require a trusted proxy;
-/// separate processes require an external counter for a cross-process limit.
+/// A missing state returns 503. Trusted proxy identities longer than 64 bytes return 400.
+/// Forwarding headers require a trusted proxy; separate processes require an external
+/// counter for a cross-process limit.
 pub fn rateLimit(comptime opts: RateLimitOptions) Middleware {
     return rateLimitWithClock(opts, monotonicMs);
 }
@@ -143,6 +145,12 @@ fn rateLimitWithClock(
                             ctx.request.header("x-forwarded-for") orelse "unknown"
                     else
                         "global";
+                    if (ip.len > RateLimitState.max_ip_len) {
+                        return .{
+                            .status = .bad_request,
+                            .body = "rate limit identity exceeds 64 bytes\n",
+                        };
+                    }
                     if (!state.admit(opts, clock, ctx, policy, ip)) {
                         const retry = struct {
                             const headers = [_]Header{.{
@@ -319,6 +327,122 @@ test "rateLimit resets at the exact window boundary" {
     clock.time = 1010;
     try std.testing.expectEqual(std.http.Status.ok, (try app(ctx)).status);
     try std.testing.expectEqual(std.http.Status.too_many_requests, (try app(ctx)).status);
+}
+
+test "rateLimit rejects repeated proxy identities longer than 64 bytes" {
+    const Clock = struct {
+        fn read(_: *Context) u64 {
+            return 1000;
+        }
+    };
+    const identity = "a" ** 65;
+    var req: @import("../http.zig").Request = .{
+        .method = .GET,
+        .target = "/",
+        .path = "/",
+        .version = "HTTP/1.1",
+        .head = "GET / HTTP/1.1\r\nx-real-ip: " ++ identity,
+        .body = "",
+        .keep_alive = true,
+    };
+    var params: context.Params = .{};
+    var state: RateLimitState = .{};
+    var ctx: Context = .{
+        .gpa = std.testing.allocator,
+        .request = &req,
+        .params = &params,
+        .rate_limit_state = &state,
+    };
+    const limiter = rateLimitWithClock(
+        .{ .trust_proxy_headers = true, .max_requests = 1 },
+        Clock.read,
+    );
+    const app = limiter(ok);
+
+    try std.testing.expectEqual(std.http.Status.bad_request, (try app(&ctx)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try app(&ctx)).status);
+
+    req.head = "GET / HTTP/1.1\r\nx-forwarded-for: " ++ identity;
+    try std.testing.expectEqual(std.http.Status.bad_request, (try app(&ctx)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try app(&ctx)).status);
+
+    // Rejected identities must not consume a bucket for their 64-byte prefix.
+    req.head = "GET / HTTP/1.1\r\nx-real-ip: " ++ "a" ** 64;
+    try std.testing.expectEqual(std.http.Status.ok, (try app(&ctx)).status);
+    try std.testing.expectEqual(std.http.Status.too_many_requests, (try app(&ctx)).status);
+}
+
+test "rateLimit preserves distinct proxy identities at the 64 byte boundary" {
+    const Clock = struct {
+        fn read(_: *Context) u64 {
+            return 1000;
+        }
+    };
+    const prefix = "a" ** 63;
+    var req: @import("../http.zig").Request = .{
+        .method = .GET,
+        .target = "/",
+        .path = "/",
+        .version = "HTTP/1.1",
+        .head = "GET / HTTP/1.1\r\nx-real-ip: " ++ prefix ++ "a",
+        .body = "",
+        .keep_alive = true,
+    };
+    var params: context.Params = .{};
+    var state: RateLimitState = .{};
+    var ctx: Context = .{
+        .gpa = std.testing.allocator,
+        .request = &req,
+        .params = &params,
+        .rate_limit_state = &state,
+    };
+    const limiter = rateLimitWithClock(
+        .{ .trust_proxy_headers = true, .max_requests = 1 },
+        Clock.read,
+    );
+    const app = limiter(ok);
+
+    try std.testing.expectEqual(std.http.Status.ok, (try app(&ctx)).status);
+    try std.testing.expectEqual(std.http.Status.too_many_requests, (try app(&ctx)).status);
+
+    req.head = "GET / HTTP/1.1\r\nx-forwarded-for: " ++ prefix ++ "b";
+    try std.testing.expectEqual(std.http.Status.ok, (try app(&ctx)).status);
+    try std.testing.expectEqual(std.http.Status.too_many_requests, (try app(&ctx)).status);
+
+    req.head = "GET / HTTP/1.1\r\nx-forwarded-for: " ++ prefix ++ "a";
+    try std.testing.expectEqual(std.http.Status.too_many_requests, (try app(&ctx)).status);
+}
+
+test "rateLimit ignores oversized proxy identities when proxy headers are untrusted" {
+    const Clock = struct {
+        fn read(_: *Context) u64 {
+            return 1000;
+        }
+    };
+    const identity = "a" ** 65;
+    const req: @import("../http.zig").Request = .{
+        .method = .GET,
+        .target = "/",
+        .path = "/",
+        .version = "HTTP/1.1",
+        .head = "GET / HTTP/1.1\r\nx-real-ip: " ++ identity ++
+            "\r\nx-forwarded-for: " ++ identity,
+        .body = "",
+        .keep_alive = true,
+    };
+    var params: context.Params = .{};
+    var state: RateLimitState = .{};
+    var ctx: Context = .{
+        .gpa = std.testing.allocator,
+        .request = &req,
+        .params = &params,
+        .rate_limit_state = &state,
+    };
+    const limiter = rateLimitWithClock(.{ .max_requests = 1 }, Clock.read);
+    const app = limiter(ok);
+
+    try std.testing.expectEqual(std.http.Status.ok, (try app(&ctx)).status);
+    try std.testing.expectEqual(std.http.Status.too_many_requests, (try app(&ctx)).status);
 }
 
 fn ok(ctx: *Context) !Response {

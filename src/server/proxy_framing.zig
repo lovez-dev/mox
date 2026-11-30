@@ -73,7 +73,7 @@ pub fn complete(bytes: []const u8, eof: bool, head_only: bool) Error!bool {
             return true;
         }
         if (chunked) {
-            return chunksComplete(bytes[offset..], eof);
+            return (try chunkTrailers(bytes[offset..], eof)) != null;
         }
         if (length) |n| {
             const actual = bytes.len - offset;
@@ -86,24 +86,27 @@ pub fn complete(bytes: []const u8, eof: bool, head_only: bool) Error!bool {
     }
 }
 
-fn chunksComplete(body: []const u8, eof: bool) Error!bool {
+/// Return the trailer offset only after the entire chunked body validates.
+/// An incomplete body returns null unless eof makes truncation an error.
+pub fn chunkTrailers(body: []const u8, eof: bool) Error!?usize {
     var pos: usize = 0;
     while (true) {
         const end = std.mem.indexOfPos(u8, body, pos, "\r\n") orelse
-            return if (eof) error.InvalidResponse else false;
+            return if (eof) error.InvalidResponse else null;
         const size = syntax.chunkSize(body[pos..end]) orelse return error.InvalidResponse;
         pos = end + 2;
         if (size == 0) {
+            const trailer_start = pos;
             while (true) {
                 const trailer_end = std.mem.indexOfPos(u8, body, pos, "\r\n") orelse return if (eof)
                     error.InvalidResponse
                 else
-                    false;
+                    null;
                 if (trailer_end == pos) {
                     if (trailer_end + 2 != body.len) {
                         return error.InvalidResponse;
                     }
-                    return true;
+                    return trailer_start;
                 }
 
                 const trailer = body[pos..trailer_end];
@@ -115,11 +118,11 @@ fn chunksComplete(body: []const u8, eof: bool) Error!bool {
             }
         }
         if (size > body.len - pos) {
-            return if (eof) error.InvalidResponse else false;
+            return if (eof) error.InvalidResponse else null;
         }
         pos += size;
         if (body.len - pos < 2) {
-            return if (eof) error.InvalidResponse else false;
+            return if (eof) error.InvalidResponse else null;
         }
         if (!std.mem.eql(u8, body[pos..][0..2], "\r\n")) {
             return error.InvalidResponse;

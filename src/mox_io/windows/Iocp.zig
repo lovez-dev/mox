@@ -20,6 +20,7 @@ resources: []Resource,
 entries: []Entry,
 path: []u16,
 completed: Queue(c.Event),
+schedule: CompletionSchedule = .{},
 
 // Blocking file control operations publish into the same completion stream.
 workers: Blocking = undefined,
@@ -594,9 +595,71 @@ fn queue(self: *Driver, event: c.Event) void {
     self.counters.completions +|= 1;
 }
 
-fn harvest(self: *Driver, output: []c.Event) usize {
-    var count = self.workers.poll(output);
+const NativeBatch = struct {
+    count: usize,
+    woke: bool = false,
+};
+
+// Keep the scheduling policy independent of the native dequeue boundary for tests.
+const CompletionSchedule = struct {
+    native_first: bool = false,
+    worker_first: bool = true,
+
+    fn harvest(self: *CompletionSchedule, sources: anytype, output: []c.Event) usize {
+        if (output.len == 0) {
+            return 0;
+        }
+        const worker_first = self.worker_first;
+        self.worker_first = !worker_first;
+        const count = if (worker_first)
+            sources.harvestWorkers(output)
+        else
+            sources.harvestCompleted(output);
+        return count + if (worker_first)
+            sources.harvestCompleted(output[count..])
+        else
+            sources.harvestWorkers(output[count..]);
+    }
+
+    fn poll(
+        self: *CompletionSchedule,
+        sources: anytype,
+        output: []c.Event,
+        duration: ?u64,
+    ) Error!usize {
+        if (output.len == 0) {
+            return 0;
+        }
+        // Alternating whole-poll priority also works with a single output slot:
+        // native packets get a turn every two polls, each local source every four.
+        const native_first = self.native_first;
+        self.native_first = !native_first;
+        if (!native_first) {
+            const present = self.harvest(sources, output);
+            if (present != 0) {
+                return present;
+            }
+        }
+        // Do not wait while local work is ready, or dequeue after consuming local
+        // events: a native error must not discard events already removed locally.
+        const native = try sources.pollNative(output, 0);
+        const present = native.count + self.harvest(sources, output[native.count..]);
+        if (present != 0 or native.woke or duration == 0) {
+            return present;
+        }
+        const waited = try sources.pollNative(output, duration);
+        return waited.count + self.harvest(sources, output[waited.count..]);
+    }
+};
+
+fn harvestWorkers(self: *Driver, output: []c.Event) usize {
+    const count = self.workers.poll(output);
     self.counters.completions +|= count;
+    return count;
+}
+
+fn harvestCompleted(self: *Driver, output: []c.Event) usize {
+    var count: usize = 0;
     while (count < output.len) {
         output[count] = self.completed.pop() orelse break;
         count += 1;
@@ -604,14 +667,15 @@ fn harvest(self: *Driver, output: []c.Event) usize {
     return count;
 }
 
-/// Batch-dequeue packets into fixed scratch storage. Round positive nanoseconds up
-/// to milliseconds so sub-millisecond waits do not accidentally become busy polls.
+/// Alternate local and native completion priority, including single-event batches.
+/// Only wait on the completion port after a nonblocking pass finds no ready work.
 pub fn poll(self: *Driver, output: []c.Event, duration: ?u64) Error!usize {
     self.counters.polls +|= 1;
-    const present = self.harvest(output);
-    if (present != 0) {
-        return present;
-    }
+    return self.schedule.poll(self, output, duration);
+}
+
+// Round positive nanoseconds up so sub-millisecond waits do not become busy polls.
+fn pollNative(self: *Driver, output: []c.Event, duration: ?u64) Error!NativeBatch {
     const milliseconds: u32 = if (duration) |ns| @intCast(@min(
         ns / 1_000_000 + @intFromBool(ns % 1_000_000 != 0),
         0xfffffffe,
@@ -627,15 +691,17 @@ pub fn poll(self: *Driver, output: []c.Event, duration: ?u64) Error!usize {
     ) == 0) {
         self.last_error = @bitCast(w.GetLastError());
         if (self.last_error == 258) {
-            return 0;
+            return .{ .count = 0 };
         }
         return error.NativeFailure;
     }
     var emitted: usize = 0;
+    var woke = false;
     for (self.entries[0..count]) |entry| {
         const overlapped = entry.overlapped orelse {
             @atomicStore(u32, &self.wake_posted, 0, .release);
             self.counters.wakeups +|= 1;
+            woke = true;
             continue;
         };
 
@@ -723,7 +789,7 @@ pub fn poll(self: *Driver, output: []c.Event, duration: ?u64) Error!usize {
         emitted += 1;
         self.counters.completions +|= 1;
     }
-    return emitted + self.harvest(output[emitted..]);
+    return .{ .count = emitted, .woke = woke };
 }
 
 pub fn stats(self: *const Driver) c.NativeStats {
@@ -741,4 +807,195 @@ fn readPeer(context: *const Context) t.Peer {
         return .unknown;
     }
     return decodePeerSlice(context.address[0..@intCast(context.address_length)]) orelse .unknown;
+}
+
+// Model executor and IOCP boundaries without threads, clocks, or Windows handles.
+const TestCompletionSources = struct {
+    workers: []const c.Event = &.{},
+    completed: []const c.Event = &.{},
+    native: []const c.Event = &.{},
+    after_wait: []const c.Event = &.{},
+    wake: bool = false,
+    fail_native: bool = false,
+    waited: bool = false,
+    wait_duration: ?u64 = 0,
+
+    fn drain(events: *[]const c.Event, output: []c.Event) usize {
+        const count = @min(events.len, output.len);
+        @memcpy(output[0..count], events.*[0..count]);
+        events.* = events.*[count..];
+        return count;
+    }
+
+    fn harvestWorkers(self: *TestCompletionSources, output: []c.Event) usize {
+        return drain(&self.workers, output);
+    }
+
+    fn harvestCompleted(self: *TestCompletionSources, output: []c.Event) usize {
+        return drain(&self.completed, output);
+    }
+
+    fn pollNative(
+        self: *TestCompletionSources,
+        output: []c.Event,
+        duration: ?u64,
+    ) Error!NativeBatch {
+        if (self.fail_native) {
+            return error.NativeFailure;
+        }
+        self.wait_duration = duration;
+        self.waited = self.waited or duration != 0;
+        const woke = self.wake;
+        self.wake = false;
+        const events = if (duration != 0) &self.after_wait else &self.native;
+        return .{ .count = drain(events, output), .woke = woke };
+    }
+};
+
+test "continuous local EOF cannot starve pending IOCP cancellation with one output slot" {
+    const testing = @import("std").testing;
+    const eof: c.Event = .{ .id = .{ .index = 1, .generation = 1 }, .status = .eof };
+    const canceled: c.Event = .{
+        .id = .{ .index = 2, .generation = 1 },
+        .status = .canceled,
+        .native_error = 995,
+        .native_domain = .win32,
+    };
+    var sources: TestCompletionSources = .{ .completed = &.{eof}, .native = &.{canceled} };
+    var schedule: CompletionSchedule = .{};
+    var output: [3]c.Event = undefined;
+    var counts: [3]usize = undefined;
+
+    counts[0] = try schedule.poll(&sources, output[0..1], 0);
+    sources.completed = &.{eof};
+    counts[1] = try schedule.poll(&sources, output[1..2], 0);
+    sources.native = &.{canceled};
+    counts[2] = try schedule.poll(&sources, output[2..3], 0);
+
+    try testing.expectEqualSlices(usize, &.{ 1, 1, 1 }, &counts);
+    try testing.expectEqualDeep([_]c.Event{ eof, canceled, eof }, output);
+}
+
+test "worker and native completions cannot starve local EOF with one output slot" {
+    const testing = @import("std").testing;
+    const worker: c.Event = .{ .id = .{ .index = 1, .generation = 1 }, .bytes = 7 };
+    const eof: c.Event = .{ .id = .{ .index = 2, .generation = 1 }, .status = .eof };
+    const native: c.Event = .{ .id = .{ .index = 3, .generation = 1 }, .bytes = 9 };
+    var sources: TestCompletionSources = .{
+        .workers = &.{worker},
+        .completed = &.{eof},
+        .native = &.{native},
+    };
+    var schedule: CompletionSchedule = .{};
+    var output: [3]c.Event = undefined;
+    var counts: [3]usize = undefined;
+
+    counts[0] = try schedule.poll(&sources, output[0..1], 0);
+    sources.workers = &.{worker};
+    counts[1] = try schedule.poll(&sources, output[1..2], 0);
+    sources.native = &.{native};
+    counts[2] = try schedule.poll(&sources, output[2..3], 0);
+
+    try testing.expectEqualSlices(usize, &.{ 1, 1, 1 }, &counts);
+    try testing.expectEqualDeep([_]c.Event{ worker, native, eof }, output);
+}
+
+test "small output batches preserve every native event amid continuous local EOF" {
+    const testing = @import("std").testing;
+    const eof: c.Event = .{ .id = .{ .index = 1, .generation = 1 }, .status = .eof };
+    const first: c.Event = .{ .id = .{ .index = 2, .generation = 1 }, .bytes = 2 };
+    const second: c.Event = .{ .id = .{ .index = 3, .generation = 1 }, .bytes = 3 };
+    const third: c.Event = .{ .id = .{ .index = 4, .generation = 1 }, .bytes = 4 };
+    var sources: TestCompletionSources = .{
+        .completed = &.{ eof, eof },
+        .native = &.{ first, second, third },
+    };
+    var schedule: CompletionSchedule = .{};
+    var output: [8]c.Event = undefined;
+    var counts: [4]usize = undefined;
+
+    counts[0] = try schedule.poll(&sources, output[0..2], 0);
+    sources.completed = &.{ eof, eof };
+    counts[1] = try schedule.poll(&sources, output[2..4], 0);
+    counts[2] = try schedule.poll(&sources, output[4..6], 0);
+    counts[3] = try schedule.poll(&sources, output[6..8], 0);
+
+    try testing.expectEqualSlices(usize, &.{ 2, 2, 2, 1 }, &counts);
+    try testing.expectEqualDeep(
+        @as([]const c.Event, &.{ eof, eof, first, second, eof, eof, third }),
+        @as([]const c.Event, output[0..7]),
+    );
+}
+
+test "native-first polling delivers ready local EOF without waiting" {
+    const testing = @import("std").testing;
+    const eof: c.Event = .{ .id = .{ .index = 1, .generation = 1 }, .status = .eof };
+    var sources: TestCompletionSources = .{ .completed = &.{eof} };
+    var schedule: CompletionSchedule = .{ .native_first = true };
+    var output: [1]c.Event = undefined;
+
+    const count = try schedule.poll(&sources, &output, null);
+
+    try testing.expectEqual(@as(usize, 1), count);
+    try testing.expectEqualDeep(eof, output[0]);
+    try testing.expect(!sources.waited);
+}
+
+test "IOCP wake sentinel ends an otherwise idle indefinite poll" {
+    const testing = @import("std").testing;
+    var sources: TestCompletionSources = .{ .wake = true };
+    var schedule: CompletionSchedule = .{};
+    var output: [1]c.Event = undefined;
+
+    const count = try schedule.poll(&sources, &output, null);
+
+    try testing.expectEqual(@as(usize, 0), count);
+    try testing.expect(!sources.waited);
+}
+
+test "native dequeue failure leaves local EOF available for the next poll" {
+    const testing = @import("std").testing;
+    const eof: c.Event = .{ .id = .{ .index = 1, .generation = 1 }, .status = .eof };
+    var sources: TestCompletionSources = .{ .completed = &.{eof}, .fail_native = true };
+    var schedule: CompletionSchedule = .{ .native_first = true };
+    var output: [1]c.Event = undefined;
+
+    try testing.expectError(error.NativeFailure, schedule.poll(&sources, &output, 0));
+    sources.fail_native = false;
+    const count = try schedule.poll(&sources, &output, 0);
+
+    try testing.expectEqual(@as(usize, 1), count);
+    try testing.expectEqualDeep(eof, output[0]);
+}
+
+test "empty output preserves both local and native events" {
+    const testing = @import("std").testing;
+    const eof: c.Event = .{ .id = .{ .index = 1, .generation = 1 }, .status = .eof };
+    const native: c.Event = .{ .id = .{ .index = 2, .generation = 1 }, .bytes = 5 };
+    var sources: TestCompletionSources = .{ .completed = &.{eof}, .native = &.{native} };
+    var schedule: CompletionSchedule = .{};
+    var output: [2]c.Event = undefined;
+
+    const empty = try schedule.poll(&sources, output[0..0], 0);
+    const local_count = try schedule.poll(&sources, output[0..1], 0);
+    const native_count = try schedule.poll(&sources, output[1..2], 0);
+
+    try testing.expectEqual(@as(usize, 0), empty);
+    try testing.expectEqual(@as(usize, 1), local_count);
+    try testing.expectEqual(@as(usize, 1), native_count);
+    try testing.expectEqualDeep([_]c.Event{ eof, native }, output);
+}
+
+test "idle polling forwards the requested timeout to the native wait" {
+    const testing = @import("std").testing;
+    const native: c.Event = .{ .id = .{ .index = 1, .generation = 1 }, .bytes = 5 };
+    var sources: TestCompletionSources = .{ .after_wait = &.{native} };
+    var schedule: CompletionSchedule = .{};
+    var output: [1]c.Event = undefined;
+
+    const count = try schedule.poll(&sources, &output, 5_000_000);
+
+    try testing.expectEqual(@as(usize, 1), count);
+    try testing.expectEqualDeep(native, output[0]);
+    try testing.expectEqual(@as(?u64, 5_000_000), sources.wait_duration);
 }

@@ -3,6 +3,7 @@
 const std = @import("std");
 const http = @import("../http.zig");
 const syntax = @import("../http_syntax.zig");
+const framing = @import("proxy_framing.zig");
 
 /// The caller frees the result. Chunked input must already have a decoded body.
 pub fn buildRequest(allocator: std.mem.Allocator, req: http.Request) ![]const u8 {
@@ -109,8 +110,12 @@ pub fn forwardResponse(allocator: std.mem.Allocator, bytes: []const u8) ![]const
             return error.InvalidResponse;
         }
         const status = syntax.decimal(status_line[9..12]) orelse return error.InvalidResponse;
+        var chunked = false;
         while (lines.next()) |line| {
             const field = syntax.field(line) orelse return error.InvalidResponse;
+            if (std.ascii.eqlIgnoreCase(field.name, "transfer-encoding")) {
+                chunked = true;
+            }
             if (std.ascii.eqlIgnoreCase(field.name, "connection")) {
                 var tokens = std.mem.splitScalar(u8, field.value, ',');
                 while (tokens.next()) |raw| {
@@ -140,7 +145,28 @@ pub fn forwardResponse(allocator: std.mem.Allocator, bytes: []const u8) ![]const
         offset = end + 4;
         if (status >= 200) {
             try out.appendSlice(allocator, "Connection: close\r\n\r\n");
-            try out.appendSlice(allocator, bytes[offset..]);
+            const body = bytes[offset..];
+            // HEAD responses may retain Transfer-Encoding without a wire body.
+            if (chunked and body.len != 0) {
+                const trailer_start = try framing.chunkTrailers(body, true) orelse
+                    return error.InvalidResponse;
+                try out.appendSlice(allocator, body[0..trailer_start]);
+                var trailers = std.mem.splitSequence(u8, body[trailer_start..], "\r\n");
+                while (trailers.next()) |line| {
+                    if (line.len == 0) {
+                        break;
+                    }
+                    const field = syntax.field(line) orelse return error.InvalidResponse;
+                    if (hopHeader(field.name, head)) {
+                        continue;
+                    }
+                    try out.appendSlice(allocator, line);
+                    try out.appendSlice(allocator, "\r\n");
+                }
+                try out.appendSlice(allocator, "\r\n");
+            } else {
+                try out.appendSlice(allocator, body);
+            }
             return out.toOwnedSlice(allocator);
         }
         try out.appendSlice(allocator, "\r\n");
@@ -270,6 +296,81 @@ test "proxy response retains exact chunk wire framing after header sanitization"
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" ++ body,
         output,
     );
+}
+
+test "proxy response filters connection-nominated trailers and preserves legal chunk framing" {
+    const head = "HTTP/1.1 200 OK\r\n" ++
+        "Transfer-Encoding: chunked\r\n" ++
+        "Connection: X-Internal\r\n" ++
+        "Connection: x-private\r\n" ++
+        "Trailer: X-Internal, X-Private, X-Digest\r\n\r\n";
+    const chunks = "3;type=\"raw\"\r\nabc\r\n2\r\nde\r\n0;done=yes\r\n";
+    const input = head ++ chunks ++
+        "x-internal: secret\r\n" ++
+        "X-Private: private\r\n" ++
+        "Keep-Alive: timeout=5\r\n" ++
+        "Proxy-Authenticate: Basic\r\n" ++
+        "X-Digest: visible\r\n\r\n";
+    try std.testing.expect(try framing.complete(input, false, false));
+
+    const output = try forwardResponse(std.testing.allocator, input);
+    defer std.testing.allocator.free(output);
+
+    try std.testing.expectEqualStrings(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" ++
+            chunks ++ "X-Digest: visible\r\n\r\n",
+        output,
+    );
+    try std.testing.expect(try framing.complete(output, false, false));
+}
+
+test "proxy response keeps the final chunk terminator when every trailer is filtered" {
+    const input = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" ++
+        "Connection: X-Internal\r\n\r\n0\r\nX-Internal: secret\r\n\r\n";
+    try std.testing.expect(try framing.complete(input, false, false));
+
+    const output = try forwardResponse(std.testing.allocator, input);
+    defer std.testing.allocator.free(output);
+
+    try std.testing.expectEqualStrings(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        output,
+    );
+    try std.testing.expect(try framing.complete(output, false, false));
+}
+
+test "proxy response scopes trailer nominations to the final head after informational responses" {
+    const input = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n" ++
+        "Connection: X-Hint\r\nX-Hint: private\r\n\r\n" ++
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" ++
+        "Connection: X-Internal\r\n\r\n" ++
+        "1\r\nx\r\n0\r\nX-Internal: secret\r\nX-Hint: visible\r\n\r\n";
+    try std.testing.expect(try framing.complete(input, false, false));
+
+    const output = try forwardResponse(std.testing.allocator, input);
+    defer std.testing.allocator.free(output);
+
+    try std.testing.expectEqualStrings(
+        "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n" ++
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" ++
+            "1\r\nx\r\n0\r\nX-Hint: visible\r\n\r\n",
+        output,
+    );
+    try std.testing.expect(try framing.complete(output, false, false));
+}
+
+test "proxy HEAD response preserves transfer encoding without requiring chunk bytes" {
+    const input = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    try std.testing.expect(try framing.complete(input, false, true));
+
+    const output = try forwardResponse(std.testing.allocator, input);
+    defer std.testing.allocator.free(output);
+
+    try std.testing.expectEqualStrings(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        output,
+    );
+    try std.testing.expect(try framing.complete(output, false, true));
 }
 
 test "proxy response rejects connection nominations that change body framing" {

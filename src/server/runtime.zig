@@ -131,11 +131,18 @@ const Server = struct {
         const EventStream = state.EventStream;
         const Upstream = state.Upstream;
 
+        const Dispatch = union(enum) {
+            response: response_types.Response,
+            proxy: routing.ProxyOptions,
+        };
+
         server: *Self,
         peer: t.Peer = .unknown,
         transport: Transport,
         request_state: RequestState,
         worker: Worker = .{},
+        // Worker callbacks prepare dispatch; only the loop may start proxy I/O.
+        worker_proxy: ?routing.ProxyOptions = null,
         // Separate storage survives mode transitions until every borrowing operation retires.
         mode: Mode = .reading,
         file: FileTransfer = .{},
@@ -334,12 +341,6 @@ const Server = struct {
                 return;
             }
 
-            if (c.request_state.entry) |entry| {
-                if (entry.proxy) |proxy_options| {
-                    try c.startProxy(proxy_options);
-                    return;
-                }
-            }
             if (c.server.config.blocking_handlers) {
                 // Unbound Work still pins connection storage through pending; close cancels
                 // work_id.
@@ -359,7 +360,7 @@ const Server = struct {
                 c.transport.pending += 1;
                 return;
             }
-            try c.respond(try c.callHandler());
+            try c.dispatch(try c.callHandler());
         }
 
         fn readHead(c: *Connection) !bool {
@@ -517,24 +518,44 @@ const Server = struct {
 
         fn runHandler(ptr: ?*anyopaque, _: usize) io.Error!usize {
             const c: *Connection = @ptrCast(@alignCast(ptr.?));
-            c.worker.response = c.callHandler() catch |err| {
+            const handler_result = c.callHandler() catch |err| {
                 c.worker.failure = err;
                 c.worker.response = .{ .status = .internal_server_error };
                 return 0;
             };
+            switch (handler_result) {
+                .response => |response| c.worker.response = response,
+                .proxy => |proxy_options| c.worker_proxy = proxy_options,
+            }
             return 0;
         }
 
-        fn callHandler(c: *Connection) !response_types.Response {
+        fn dispatch(c: *Connection, result: Dispatch) !void {
+            switch (result) {
+                .response => |response| try c.respond(response),
+                .proxy => |proxy_options| try c.startProxy(proxy_options),
+            }
+        }
+
+        fn callHandler(c: *Connection) !Dispatch {
             var ctx = c.context();
             if (c.request_state.entry) |entry| {
-                return entry.handler(&ctx) catch |err| c.mapHandlerError(&ctx, err);
+                const response = entry.handler(&ctx) catch |err| {
+                    if (err == error.ProxyRouteDispatchedByServer) {
+                        if (entry.proxy) |proxy_options| {
+                            return .{ .proxy = proxy_options };
+                        }
+                    }
+                    return .{ .response = c.mapHandlerError(&ctx, err) };
+                };
+                return .{ .response = response };
             }
 
             var methods: [16]std.http.Method = undefined;
             const count = c.server.router.allowedMethods(ctx.request.path, &methods);
             if (count == 0) {
-                return c.server.config.not_found(&ctx) catch |err| c.mapHandlerError(&ctx, err);
+                return .{ .response = c.server.config.not_found(&ctx) catch |err|
+                    c.mapHandlerError(&ctx, err) };
             }
 
             var allow: std.ArrayListUnmanaged(u8) = .empty;
@@ -547,7 +568,7 @@ const Server = struct {
 
             const allow_headers = try ctx.gpa.alloc(response_types.Header, 1);
             allow_headers[0] = .{ .name = "allow", .value = allow.items };
-            return .{ .status = .method_not_allowed, .headers = allow_headers };
+            return .{ .response = .{ .status = .method_not_allowed, .headers = allow_headers } };
         }
 
         fn mapHandlerError(
@@ -1246,7 +1267,12 @@ const Server = struct {
                 try c.flush();
                 try c.processWs();
             } else {
-                try c.respond(c.worker.response);
+                if (c.worker_proxy) |proxy_options| {
+                    c.worker_proxy = null;
+                    try c.dispatch(.{ .proxy = proxy_options });
+                } else {
+                    try c.dispatch(.{ .response = c.worker.response });
+                }
             }
             return;
         }
@@ -1707,6 +1733,172 @@ test "websocket upgrade separates allocation failure and preserves the first err
     }
 }
 
+const ProxyDispatchTest = struct {
+    server: Server = undefined,
+    connection: Server.Connection = undefined,
+
+    const route = routing.proxyRoute(.GET, "/", .{ .address = t.Address.loopback(0) });
+    const middleware = @import("../middleware.zig");
+    const guarded_route: routing.Route = .{
+        .method = .GET,
+        .path = "/",
+        .handler = middleware.compose(
+            .{middleware.requireHeader("authorization", "allowed")},
+            route.handler,
+        ),
+        .proxy = route.proxy,
+    };
+
+    fn init(self: *ProxyDispatchTest, selected: routing.Route, request: []const u8) !void {
+        try self.server.init(.{
+            .gpa = std.testing.allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{},
+            .executor = .disabled,
+            .max_connections = 1,
+        });
+        self.connection = .{
+            .server = &self.server,
+            // Keep client writes queued, as in the neighboring response tests.
+            .transport = .{ .handle = null, .sending = true },
+            .request_state = .{
+                .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+                .request = http.parse(request).request,
+                .entry = .{
+                    .method = selected.method,
+                    .path = selected.path,
+                    .handler = selected.handler,
+                    .proxy = selected.proxy,
+                },
+            },
+        };
+    }
+
+    fn deinit(self: *ProxyDispatchTest) void {
+        self.connection.request_state.arena.deinit();
+        self.connection.transport.output.deinit(self.connection.allocator());
+        self.server.deinit();
+    }
+
+    fn execute(self: *ProxyDispatchTest, worker: bool) !void {
+        if (worker) {
+            _ = try Server.Connection.runHandler(&self.connection, 0);
+            try self.connection.completed(.{
+                .id = null,
+                .handle = t.invalid_handle,
+                .kind = .work,
+                .status = .ok,
+            });
+        } else {
+            try self.connection.process();
+        }
+    }
+};
+
+test "proxy middleware rejection responds before any upstream dispatch on loop and worker" {
+    for ([_]bool{ false, true }) |worker| {
+        var fixture: ProxyDispatchTest = .{};
+        try fixture.init(
+            ProxyDispatchTest.guarded_route,
+            "GET / HTTP/1.1\r\nHost: upstream\r\n\r\n",
+        );
+        defer fixture.deinit();
+
+        try fixture.execute(worker);
+
+        const connection = &fixture.connection;
+        try std.testing.expectEqual(.response, connection.mode);
+        try std.testing.expectEqual(.unauthorized, connection.request_state.response.status);
+        try std.testing.expect(std.mem.endsWith(
+            u8,
+            connection.transport.output.items,
+            "unauthorized\n",
+        ));
+        try std.testing.expectEqual(null, connection.upstream.handle);
+        try std.testing.expectEqualStrings("", connection.upstream.request);
+        try std.testing.expectEqual(@as(usize, 0), connection.transport.pending);
+        try std.testing.expectEqual(null, connection.worker_proxy);
+        try std.testing.expectEqual(null, connection.request_state.observation.error_name);
+    }
+}
+
+test "authorized and bare proxy handlers dispatch without mapping the proxy sentinel" {
+    for ([_]routing.Route{ ProxyDispatchTest.guarded_route, ProxyDispatchTest.route }) |route| {
+        for ([_]bool{ false, true }) |worker| {
+            var fixture: ProxyDispatchTest = .{};
+            try fixture.init(
+                route,
+                "GET / HTTP/1.1\r\nHost: upstream\r\n" ++
+                    "Authorization: allowed\r\n\r\n",
+            );
+            defer fixture.deinit();
+
+            // Probe proxy target validation only after parsing a valid HTTP request.
+            fixture.connection.request_state.request.?.target = "/#fragment";
+
+            try std.testing.expectError(error.InvalidRequest, fixture.execute(worker));
+
+            const connection = &fixture.connection;
+            try std.testing.expectEqual(.proxy, connection.mode);
+            try std.testing.expectEqual(@as(usize, 0), connection.transport.output.items.len);
+            try std.testing.expectEqual(null, connection.upstream.handle);
+            try std.testing.expectEqual(null, connection.worker_proxy);
+            try std.testing.expectEqual(null, connection.worker.failure);
+            try std.testing.expectEqual(null, connection.request_state.observation.error_name);
+        }
+    }
+}
+
+test "proxy policy errors and a sentinel without proxy options retain handler error mapping" {
+    const handler = struct {
+        fn fail(_: *context_types.Context) !response_types.Response {
+            return error.ProxyPolicyFailure;
+        }
+    };
+    const cases = [_]struct { route: routing.Route, cause: anyerror }{
+        .{
+            .route = .{
+                .method = .GET,
+                .path = "/",
+                .handler = handler.fail,
+                .proxy = ProxyDispatchTest.route.proxy,
+            },
+            .cause = error.ProxyPolicyFailure,
+        },
+        .{
+            .route = .{
+                .method = .GET,
+                .path = "/",
+                .handler = ProxyDispatchTest.route.handler,
+            },
+            .cause = error.ProxyRouteDispatchedByServer,
+        },
+    };
+    for (cases) |scenario| {
+        for ([_]bool{ false, true }) |worker| {
+            var fixture: ProxyDispatchTest = .{};
+            try fixture.init(scenario.route, "GET / HTTP/1.1\r\nHost: upstream\r\n\r\n");
+            defer fixture.deinit();
+
+            try fixture.execute(worker);
+
+            const connection = &fixture.connection;
+            try std.testing.expectEqual(.response, connection.mode);
+            try std.testing.expectEqual(
+                .internal_server_error,
+                connection.request_state.response.status,
+            );
+            try std.testing.expectEqualStrings(
+                @errorName(scenario.cause),
+                connection.request_state.observation.error_name.?,
+            );
+            try std.testing.expectEqual(null, connection.upstream.handle);
+            try std.testing.expectEqualStrings("", connection.upstream.request);
+            try std.testing.expectEqual(null, connection.worker.failure);
+        }
+    }
+}
+
 test "handler failures keep the original error in server observations only" {
     const handlers = struct {
         fn route(_: *context_types.Context) !response_types.Response {
@@ -1754,7 +1946,7 @@ test "handler failures keep the original error in server observations only" {
         defer connection.request_state.arena.deinit();
         defer connection.transport.output.deinit(connection.allocator());
 
-        const response = try connection.callHandler();
+        const response = (try connection.callHandler()).response;
         try connection.respond(response);
 
         const error_name = @errorName(scenario.cause);
