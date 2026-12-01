@@ -101,6 +101,26 @@ The runtime uses native socket and completion APIs instead of a separate network
 The HTTP/1.1 codec runs on the same loop, so request framing, I/O cancellation, and buffer
 retirement share one lifecycle. Deploy behind a TLS-terminating proxy for HTTPS.
 
+The I/O source tree follows five responsibilities:
+
+```text
+src/mox_io/
+  mox_io.zig        Public facade; exported names remain stable.
+  error.zig         Shared failures and diagnostic values.
+  fmt.zig           Formatting into caller-owned storage.
+  testing.zig       Test-only injection and fixtures.
+  api/              Sockets, files, streams, groups, processes, and their adapters.
+  core/             Loop, driver contract, lifecycle state, and portable value types.
+  mem/              Allocation, tracking, arenas, and byte operations.
+  native/           Backend selection, system profiles, ABI conversion, and OS code.
+  runtime/          Blocking Executor, per-Loop ExecutorLease, and owner threads.
+```
+
+Native code consumes portable contracts from `core/`; it does not import `api/` adapters.
+Platform helper selection stays in `native/system.zig`. The optional standalone entry,
+panic hooks, and compiler memory routines live in `native/startup.zig`; the public
+`runtime` namespace keeps exposing those helpers.
+
 `Loop` owns operation identities, deadlines, cancellation reasons, partial-transfer progress,
 and resource retirement. Native close retries retain the resource until release is proven;
 a hidden descriptor from a failed open follows the same close policy before its terminal
@@ -108,7 +128,7 @@ result becomes visible. Drivers report native retirement and preserve results ac
 errors. A cancellation request alone does not release borrowed buffers.
 
 `Executor` retains blocking jobs until their Loop client consumes the result; its per-Loop
-`Pool` reserves and drains that client lease. `Runtime` manages independent owner Loops and
+`ExecutorLease` reserves and drains that client lease. `Runtime` manages independent owner Loops and
 threads. Runtime admission and each Inbox use separate producer gates: both pins must span
 publication through the native wake call, and shutdown waits for admitted producers.
 

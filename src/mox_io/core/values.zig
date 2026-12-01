@@ -1,9 +1,11 @@
 //! Portable I/O identities, operation values and completion records.
 
-pub const Address = @import("../net/address.zig").Address;
-pub const Peer = @import("../net/address.zig").Peer;
-pub const FileOpenOptions = @import("../fs/types.zig").OpenOptions;
-pub const FileInfo = @import("../fs/types.zig").Info;
+pub const Address = @import("address.zig").Address;
+pub const Peer = @import("address.zig").Peer;
+pub const FileOpenOptions = @import("file_types.zig").OpenOptions;
+pub const FileInfo = @import("file_types.zig").Info;
+
+pub const ResolveResult = struct { count: usize = 0, truncated: bool = false };
 
 pub const none = ~@as(u32, 0);
 pub const invalid_native = ~@as(usize, 0);

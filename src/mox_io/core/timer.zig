@@ -1,7 +1,7 @@
 //! Owner-only deadline heap with operation-slot back pointers.
 
 const op = @import("operation.zig");
-const none = @import("../types.zig").none;
+const none = @import("values.zig").none;
 
 pub const Entry = struct { deadline: u64, index: u32 };
 

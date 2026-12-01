@@ -1,6 +1,6 @@
 //! Owner-only native resources and their pending-close reservations.
 
-const t = @import("../types.zig");
+const t = @import("values.zig");
 const Error = @import("../error.zig").Error;
 
 pub const State = enum { free, reserved, opening, open, closing, closed, retired };

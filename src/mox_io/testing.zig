@@ -1,31 +1,31 @@
 //! Internal fixtures exported only in test compilations.
 
-pub const Loop = @import("loop.zig").Engine;
+pub const Loop = @import("core/loop.zig").Engine;
 
 pub fn Runtime(comptime Backend: type) type {
-    return @import("runtime/pool.zig").Runtime(Loop(Backend));
+    return @import("runtime/owners.zig").Runtime(Loop(Backend));
 }
 
-pub const Stream = @import("stream.zig").Stream;
-pub const Group = @import("group.zig").Group;
-pub const Dispatcher = @import("dispatch.zig").Dispatcher;
-pub const Socket = @import("net/socket.zig").Socket;
-pub const Udp = @import("net/udp.zig").Udp;
-pub const Dial = @import("net/dial.zig").Dial;
-pub const File = @import("fs/file.zig").File;
+pub const Stream = @import("api/stream.zig").Stream;
+pub const Group = @import("api/group.zig").Group;
+pub const Dispatcher = @import("api/dispatch.zig").Dispatcher;
+pub const Socket = @import("api/net/socket.zig").Socket;
+pub const Udp = @import("api/net/udp.zig").Udp;
+pub const Dial = @import("api/net/dial.zig").Dial;
+pub const File = @import("api/fs/file.zig").File;
 pub const protocol = @import("core/protocol.zig");
 pub const Layout = @import("mem/layout.zig").Layout;
 pub const Queue = @import("core/queue.zig").Queue;
-pub const ReadinessDriver = @import("drivers/readiness.zig").Driver;
-pub const system = @import("system.zig");
+pub const ReadinessDriver = @import("native/readiness.zig").Driver;
+pub const system = @import("native/system.zig");
 pub const errors = @import("error.zig");
-pub const error_mappings = @import("native_error.zig");
+pub const error_mappings = @import("native/error_mapping.zig");
 
 pub const drivers = struct {
-    pub const Iocp = @import("windows/Iocp.zig");
-    pub const Epoll = @import("linux/epoll.zig").Driver;
-    pub const Uring = @import("linux/Uring.zig");
-    pub const Kqueue = @import("unix/bsd/kqueue.zig").Driver;
+    pub const Iocp = @import("native/windows/Iocp.zig");
+    pub const Epoll = @import("native/linux/epoll_backend.zig").Driver;
+    pub const Uring = @import("native/linux/Uring.zig");
+    pub const Kqueue = @import("native/unix/bsd/kqueue_backend.zig").Driver;
 };
 
 pub const DefaultBackend = switch (@import("builtin").os.tag) {
@@ -35,8 +35,8 @@ pub const DefaultBackend = switch (@import("builtin").os.tag) {
     else => @compileError("unsupported operating system"),
 };
 
-pub const AddressCodec = @import("net/codec.zig").Codec;
-pub const AddressProfile = @import("net/codec.zig").Profile;
+pub const AddressCodec = @import("native/address_codec.zig").Codec;
+pub const AddressProfile = @import("native/address_codec.zig").Profile;
 
 /// One-shot poll failure injection for owner-thread tests. The fixture and observer context
 /// must remain alive until the hook fires or is removed; remove an untriggered fixture before
@@ -54,7 +54,7 @@ pub const PollFailure = struct {
         run: *const fn (?*anyopaque) void,
     };
 
-    loop: ?*@import("loop.zig").Loop = null,
+    loop: ?*@import("core/loop.zig").Loop = null,
     failure: errors.Failure = .{ .kind = error.NativeFailure },
     observer: ?Observer = null,
     did_fire: bool = false,
@@ -63,7 +63,7 @@ pub const PollFailure = struct {
     /// until triggered or deinitialized. An occupied hook is left unchanged and returns Busy.
     pub fn install(
         self: *PollFailure,
-        loop: *@import("loop.zig").Loop,
+        loop: *@import("core/loop.zig").Loop,
         options: Options,
     ) errors.Error!void {
         _ = try loop.backendInfo();
@@ -116,13 +116,13 @@ pub const PollFailure = struct {
     }
 };
 
-fn cleanupTestLoop(loop: *@import("loop.zig").Loop) void {
+fn cleanupTestLoop(loop: *@import("core/loop.zig").Loop) void {
     if (!loop.initialized) {
         return;
     }
     loop.shutdown() catch @panic("test Loop shutdown failed");
     const deadline = loop.now() + 5_000_000_000;
-    var completions: [4]@import("types.zig").Completion = undefined;
+    var completions: [4]@import("core/types.zig").Completion = undefined;
     while (loop.stats().active_operations != 0 or loop.stats().active_resources != 0 or
         loop.stats().completions_queued != 0)
     {
@@ -142,7 +142,7 @@ fn cleanupTestLoop(loop: *@import("loop.zig").Loop) void {
 
 test "poll failure is one shot, preserves diagnostics and leaves queued timer results" {
     const std = @import("std");
-    const NativeLoop = @import("loop.zig").Loop;
+    const NativeLoop = @import("core/loop.zig").Loop;
     var loop: NativeLoop = undefined;
     try loop.init(@import("mem/page_allocator.zig").allocator(), .{
         .operations = 1,
@@ -153,7 +153,7 @@ test "poll failure is one shot, preserves diagnostics and leaves queued timer re
     defer cleanupTestLoop(&loop);
 
     const timer_id = try loop.sleepUntil(loop.now(), 41);
-    var ignored: [1]@import("types.zig").Completion = undefined;
+    var ignored: [1]@import("core/types.zig").Completion = undefined;
     try std.testing.expectEqual(@as(usize, 0), try loop.poll(&.{}, .none));
     try std.testing.expectEqual(@as(usize, 1), loop.stats().completions_queued);
     const capabilities = loop.capabilities();
@@ -200,7 +200,7 @@ test "poll failure is one shot, preserves diagnostics and leaves queued timer re
 
 test "deinitializing an untriggered fixture restores normal polling" {
     const std = @import("std");
-    const NativeLoop = @import("loop.zig").Loop;
+    const NativeLoop = @import("core/loop.zig").Loop;
     var loop: NativeLoop = undefined;
     try loop.init(@import("mem/page_allocator.zig").allocator(), .{
         .operations = 1,
@@ -226,7 +226,7 @@ test "deinitializing an untriggered fixture restores normal polling" {
 
 test "a second fixture cannot replace an installed poll failure" {
     const std = @import("std");
-    const NativeLoop = @import("loop.zig").Loop;
+    const NativeLoop = @import("core/loop.zig").Loop;
     var loop: NativeLoop = undefined;
     try loop.init(@import("mem/page_allocator.zig").allocator(), .{
         .operations = 1,
@@ -257,7 +257,7 @@ test "a second fixture cannot replace an installed poll failure" {
 
 test "late deinit after firing does not remove a later installation" {
     const std = @import("std");
-    const NativeLoop = @import("loop.zig").Loop;
+    const NativeLoop = @import("core/loop.zig").Loop;
     var loop: NativeLoop = undefined;
     try loop.init(@import("mem/page_allocator.zig").allocator(), .{
         .operations = 1,
@@ -288,7 +288,7 @@ test "late deinit after firing does not remove a later installation" {
 
 test "a fired fixture can be installed again with a fresh failure" {
     const std = @import("std");
-    const NativeLoop = @import("loop.zig").Loop;
+    const NativeLoop = @import("core/loop.zig").Loop;
     var loop: NativeLoop = undefined;
     try loop.init(@import("mem/page_allocator.zig").allocator(), .{
         .operations = 1,

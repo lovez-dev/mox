@@ -4,7 +4,7 @@
 //! Acquire/release atomics protect the only shared byte; callers do not own it.
 //! This is the documented exception to instance-owned runtime state in README.md.
 
-const Thread = @import("../sync.zig").Thread;
+const Thread = @import("../native/sync.zig").Thread;
 
 var held: u8 = 0;
 

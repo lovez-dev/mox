@@ -1,7 +1,7 @@
 //! Page-backed allocation through the selected operating system.
 
 const base = @import("allocator.zig");
-const os = @import("../system.zig");
+const os = @import("../native/system.zig");
 
 /// Reserve native pages and retain the rounded length for release and accounting.
 pub fn allocator() base.Allocator {

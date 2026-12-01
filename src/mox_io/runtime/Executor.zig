@@ -6,9 +6,9 @@ const mem = @import("../mem/allocator.zig");
 const Tracking = @import("../mem/Tracking.zig");
 const Arena = @import("../mem/Arena.zig");
 const Layout = @import("../mem/layout.zig").Layout;
-const Mutex = @import("../sync.zig").Mutex;
-const Condition = @import("../sync.zig").Condition;
-const Thread = @import("../sync.zig").Thread;
+const Mutex = @import("../native/sync.zig").Mutex;
+const Condition = @import("../native/sync.zig").Condition;
+const Thread = @import("../native/sync.zig").Thread;
 const Queue = @import("../core/queue.zig").Queue;
 const Error = @import("../error.zig").Error;
 

@@ -2,7 +2,7 @@
 
 const base = @import("allocator.zig");
 const Tracking = @import("Tracking.zig");
-const Mutex = @import("../sync.zig").Mutex;
+const Mutex = @import("../native/sync.zig").Mutex;
 const Error = @import("../error.zig").Error;
 
 const Shared = @This();
