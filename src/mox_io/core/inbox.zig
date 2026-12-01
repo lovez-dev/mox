@@ -78,7 +78,11 @@ pub fn Inbox(comptime Command: type) type {
                 const candidate = &self.storage[position & (self.storage.len - 1)];
                 const sequence = @atomicLoad(usize, &candidate.sequence, .acquire);
                 const difference: isize = @bitCast(sequence -% position);
-                if (difference == 0) {
+                // For one cell, publication and release use the same sequence. Only the
+                // consumer's head store proves the previous payload has been copied.
+                const available = difference == 0 and (self.storage.len != 1 or
+                    @atomicLoad(usize, &self.head, .acquire) == position);
+                if (available) {
                     if (@cmpxchgWeak(
                         usize,
                         &self.tail,
@@ -91,7 +95,7 @@ pub fn Inbox(comptime Command: type) type {
                     } else {
                         break candidate;
                     }
-                } else if (difference < 0) {
+                } else if (difference <= 0) {
                     _ = @atomicRmw(u64, &self.rejected, .Add, 1, .monotonic);
                     return error.QueueFull;
                 } else {
@@ -196,4 +200,24 @@ pub fn Inbox(comptime Command: type) type {
             };
         }
     };
+}
+
+fn ignoreWake(_: void) void {}
+
+test "a single inbox cell rejects posts until its payload is copied out" {
+    const testing = @import("std").testing;
+    const Queue = Inbox(u32);
+    var cells: [1]Queue.Cell = undefined;
+    var queue: Queue = .{};
+    queue.init(&cells);
+
+    try queue.post(10, {}, ignoreWake);
+    try testing.expectError(error.QueueFull, queue.post(20, {}, ignoreWake));
+    try testing.expectEqual(@as(?u32, 10), queue.pop());
+
+    try queue.post(20, {}, ignoreWake);
+    queue.seal();
+    try testing.expect(!queue.quiescent());
+    try testing.expectEqual(@as(?u32, 20), queue.pop());
+    try testing.expect(queue.quiescent());
 }

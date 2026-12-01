@@ -1,6 +1,7 @@
 //! Real backend contracts exercised only through the public mox_io API.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const support = @import("support.zig");
 
 test "explicit backend selection does not fall back" {
@@ -18,4 +19,9 @@ comptime {
     _ = @import("lifecycle.zig");
     _ = @import("file.zig");
     _ = @import("coordination.zig");
+    if (builtin.os.tag == .windows) {
+        _ = @import("windows_network.zig");
+    } else {
+        _ = @import("process.zig");
+    }
 }

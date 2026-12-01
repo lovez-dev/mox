@@ -86,6 +86,7 @@ pub const fmt = @import("fmt.zig");
 pub const testing = if (@import("builtin").is_test) @import("testing.zig") else struct {};
 
 test {
+    _ = @import("core/inbox.zig");
     _ = @import("core/loop.zig");
     _ = @import("testing.zig");
 }

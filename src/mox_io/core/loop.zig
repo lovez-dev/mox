@@ -590,9 +590,7 @@ pub fn Engine(comptime Backend: type) type {
             return id;
         }
 
-        /// Copy a socket's bound endpoint; query this after port-zero listen/bind to obtain
-        /// the assigned port. Returned addresses do not borrow native scratch buffers.
-        pub fn localAddress(self: *Self, handle: t.Handle) Error!t.Address {
+        fn socketResource(self: *Self, handle: t.Handle) Error!*const res.Slot {
             try self.checkOwner();
             const resource = try self.resources.get(handle);
             if (resource.state != .open) {
@@ -601,17 +599,23 @@ pub fn Engine(comptime Backend: type) type {
             if (resource.kind == .file) {
                 return error.InvalidResource;
             }
+            if (resource.connection == .failed) {
+                return error.InvalidState;
+            }
+            return resource;
+        }
+
+        /// Copy a socket's bound endpoint; query this after port-zero listen/bind to obtain
+        /// the assigned port. Returned addresses do not borrow native scratch buffers.
+        pub fn localAddress(self: *Self, handle: t.Handle) Error!t.Address {
+            const resource = try self.socketResource(handle);
             return self.driver.localAddress(resource.native);
         }
 
         /// Return an owned endpoint value, including a named or unnamed Unix peer.
         pub fn peerAddress(self: *Self, handle: t.Handle) Error!t.Address {
-            try self.checkOwner();
-            const resource = try self.resources.get(handle);
-            if (resource.state != .open) {
-                return error.Closing;
-            }
-            if (resource.kind == .file or resource.kind == .listener) {
+            const resource = try self.socketResource(handle);
+            if (resource.kind == .listener) {
                 return error.InvalidResource;
             }
             return self.driver.peerAddress(resource.native);
@@ -619,11 +623,7 @@ pub fn Engine(comptime Backend: type) type {
 
         /// Disable or enable Nagle's algorithm on a TCP endpoint.
         pub fn noDelay(self: *Self, handle: t.Handle, enabled: bool) Error!void {
-            try self.checkOwner();
-            const resource = try self.resources.get(handle);
-            if (resource.state != .open) {
-                return error.Closing;
-            }
+            const resource = try self.socketResource(handle);
             if (resource.kind != .tcp) {
                 return error.InvalidResource;
             }
@@ -638,14 +638,7 @@ pub fn Engine(comptime Backend: type) type {
             option: @import("socket_options.zig").Option,
             value: i32,
         ) Error!void {
-            try self.checkOwner();
-            const resource = try self.resources.get(handle);
-            if (resource.state != .open) {
-                return error.Closing;
-            }
-            if (resource.kind == .file) {
-                return error.InvalidResource;
-            }
+            const resource = try self.socketResource(handle);
             try @import("socket_options.zig").validate(option, value);
             _ = try self.driver.socketControl(
                 resource.native,
@@ -658,14 +651,7 @@ pub fn Engine(comptime Backend: type) type {
             handle: t.Handle,
             option: @import("socket_options.zig").Option,
         ) Error!i32 {
-            try self.checkOwner();
-            const resource = try self.resources.get(handle);
-            if (resource.state != .open) {
-                return error.Closing;
-            }
-            if (resource.kind == .file) {
-                return error.InvalidResource;
-            }
+            const resource = try self.socketResource(handle);
             return self.driver.socketControl(resource.native, .{ .get = option });
         }
 
@@ -728,7 +714,8 @@ pub fn Engine(comptime Backend: type) type {
             );
         }
 
-        /// Connect once; failed or canceled endpoints must be closed.
+        /// Connect once. Failed endpoints and endpoints whose connect was canceled or
+        /// timed out must be closed and no longer allow native socket control.
         pub fn connect(
             self: *Self,
             handle: t.Handle,
@@ -1173,10 +1160,8 @@ pub fn Engine(comptime Backend: type) type {
 
         fn requestCancel(self: *Self, id: t.OpId, reason: t.Status) Error!t.CancelResult {
             const slot = try self.operations.get(id);
-            const action = slot.requestCancel(
-                reason,
-                self.operations.requests[id.index].kind == .timer,
-            );
+            const request = &self.operations.requests[id.index];
+            const action = slot.requestCancel(reason, request.kind == .timer);
             switch (action) {
                 .already_completed => return .already_completed,
                 .already_requested => return .requested,
@@ -1185,7 +1170,14 @@ pub fn Engine(comptime Backend: type) type {
             self.deadlines.remove(id.index);
             switch (action) {
                 .complete => self.finish(.{ .id = id, .status = reason }),
-                .cancel_native => self.driver.cancel(id),
+                .cancel_native => {
+                    if (request.kind == .connect) {
+                        // A readiness backend can close the descriptor immediately, before
+                        // the canceled completion retires. Block controls before it does.
+                        self.resources.slots[request.handle.index].connection = .failed;
+                    }
+                    self.driver.cancel(id);
+                },
                 .retiring => {},
                 .already_completed, .already_requested => unreachable,
             }

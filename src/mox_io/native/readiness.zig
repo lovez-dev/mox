@@ -317,7 +317,8 @@ pub fn Driver(comptime Native: type) type {
             } else if (resource.write == request) {
                 resource.write = null;
                 if (request.kind == .connect) {
-                    // Closing is the portable way to retire an in-progress connect.
+                    // Close to abort the connect. The Loop has already blocked socket
+                    // controls; keep the retired record so detach cannot close it twice.
                     self.native.remove(resource.native, resource.watched_write) catch {
                         // Closing the descriptor below also retires its native watch.
                         self.last_error = self.native.last_error;

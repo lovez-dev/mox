@@ -241,7 +241,7 @@ test "a cross thread post makes an armed owner poll return before its wait deadl
     var context: WakeContext = .{ .loop = &loop };
     var producer: io.sync.Thread = .{};
     var output: [1]io.Completion = undefined;
-    try support.init(&loop, .{ .operations = 1, .resources = 1, .inbox = 4 });
+    try support.init(&loop, .{ .operations = 1, .resources = 1, .inbox = 1 });
     defer support.deinit(&loop);
     try producer.start(WakeContext.produce, &context);
     defer {

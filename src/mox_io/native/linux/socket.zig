@@ -246,7 +246,14 @@ fn attemptOnce(request: *c.Request, connect_started: bool) Attempt {
     }
 
     const native_error = s.errno(result);
-    if (native_error == 11 or native_error == 115 or native_error == 114) {
+    // AF_UNIX backlog exhaustion does not start a connect; SO_ERROR could report
+    // zero on the still-unconnected socket. Return the original EAGAIN instead.
+    const pending = switch (native_error) {
+        11 => request.kind != .connect or connect_started or request.address.family() != .unix,
+        114, 115 => true,
+        else => false,
+    };
+    if (pending) {
         return .{ .event = event, .pending = true };
     }
     if (native_error == 106 and request.kind == .connect) {

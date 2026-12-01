@@ -349,6 +349,32 @@ fn extension(self: *Driver, comptime T: type, fd: usize, guid: *const Guid) Erro
     return pointer;
 }
 
+fn ensureConnectBound(
+    self: *Driver,
+    native: usize,
+    family: t.Address.Family,
+    storage: *align(8) [128]u8,
+) Error!void {
+    var length: i32 = storage.len;
+    if (getsockname(native, storage, &length) == 0) {
+        return;
+    }
+
+    // ConnectEx requires a bound socket. getsockname reports WSAEINVAL if unbound.
+    const code = WSAGetLastError();
+    if (code != win_abi.WSAEINVAL) {
+        self.last_error = code;
+        return error.NativeFailure;
+    }
+
+    const unspecified = if (family == .ipv4) t.Address.any(0) else t.Address.any6(0);
+    const bind_length = try encode(unspecified, storage);
+    if (bind(native, storage, bind_length) != 0) {
+        self.last_error = WSAGetLastError();
+        return error.NativeFailure;
+    }
+}
+
 /// Borrow one stable OVERLAPPED context per admitted operation. Immediate native
 /// success still awaits its completion packet; never recycle the context on return.
 pub fn submit(self: *Driver, request: *c.Request) Error!void {
@@ -462,15 +488,11 @@ pub fn submit(self: *Driver, request: *c.Request) Error!void {
                 &connect_guid,
             );
             resource.connect_ex = connect_ex;
-            const unspecified = if (request.address.family() == .ipv4)
-                t.Address.any(0)
-            else
-                t.Address.any6(0);
-            const bind_length = try encode(unspecified, &context.address);
-            if (bind(request.native, &context.address, bind_length) != 0) {
-                self.last_error = WSAGetLastError();
-                return error.NativeFailure;
-            }
+            try self.ensureConnectBound(
+                request.native,
+                request.address.family(),
+                &context.address,
+            );
             context.address_length = @intCast(try encode(request.address, &context.address));
             if (connect_ex(
                 request.native,

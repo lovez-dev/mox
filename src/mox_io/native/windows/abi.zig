@@ -9,6 +9,8 @@ pub const invalid_handle: Handle = @ptrFromInt(~@as(usize, 0));
 
 pub const Bool = i32;
 
+pub const WSAEINVAL = 10022;
+
 // System, file, process, and completion layouts use the native ABI.
 pub const SystemInfo = extern struct {
     architecture: u16,

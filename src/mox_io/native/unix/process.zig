@@ -11,6 +11,7 @@ const Error = errors.Error;
 const native_error = @import("../error_mapping.zig");
 
 pub const domain = @import("pipe.zig").domain;
+pub const no_child_errno = @intFromEnum(@import("std").posix.E.CHILD);
 
 fn failed(code: i32) errors.Failure {
     return native_error.classify(.{ .domain = domain, .code = code });

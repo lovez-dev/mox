@@ -1,5 +1,6 @@
 //! Owned child processes with selective pipe redirection and worker-backed waits.
 
+const builtin = @import("builtin");
 const t = @import("../core/values.zig");
 const Error = @import("../error.zig").Error;
 const Mutex = @import("../native/sync.zig").Mutex;
@@ -16,6 +17,7 @@ pub const Child = struct {
     mutex: Mutex = .{},
     pending: ?t.OpId = null,
     spawning: bool = false,
+    /// True once the child no longer needs waiting, even if Unix lost its exit status.
     reaped: bool = false,
     termination: ?Termination = null,
     native_error: i32 = 0,
@@ -96,6 +98,8 @@ pub const Child = struct {
 
     /// Run a bounded-worker wait and keep Child stable until complete consumes its
     /// result. Cancel/deadline do not kill the child or interrupt a running wait callback.
+    /// On Unix, ECHILD retires the child without setting termination. Further waits
+    /// return InvalidState once the failed completion has been consumed.
     pub fn wait(self: *Child, loop: anytype, options: t.SubmitOptions) Error!t.OpId {
         if (self.spawning) {
             return error.Busy;
@@ -105,6 +109,9 @@ pub const Child = struct {
         }
         if (self.pending != null) {
             return error.Busy;
+        }
+        if (self.reaped and self.termination == null) {
+            return error.InvalidState;
         }
         self.native_error = 0;
         const id = try loop.work(
@@ -145,6 +152,12 @@ pub const Child = struct {
                 ?Termination,
                 native_process.poll(self.native),
             ) catch |err| {
+                if (builtin.os.tag != .windows and
+                    self.native_error == native_process.no_child_errno)
+                {
+                    // Stop signaling the PID as soon as waitpid reports lost ownership.
+                    self.reaped = true;
+                }
                 self.mutex.unlock();
                 return err;
             };
@@ -163,6 +176,8 @@ pub const Child = struct {
     }
 
     /// Terminate explicitly; canceling a wait alone does not kill the child.
+    /// To signal safely on Unix, prevent external and automatic reaping until wait
+    /// observes termination or ECHILD. Checking a PID first cannot stop its reuse.
     pub fn kill(self: *Child) Error!void {
         if (self.spawning) {
             return error.Busy;
@@ -178,7 +193,7 @@ pub const Child = struct {
         try self.nativeValue(void, native_process.kill(self.native));
     }
 
-    /// A child must be waited and its completion consumed before releasing it.
+    /// Release the child after wait retires it and its completion is consumed.
     pub fn deinit(self: *Child) Error!void {
         if (self.spawning) {
             return error.Busy;
