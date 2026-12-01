@@ -3,6 +3,7 @@
 //! event. Cancellation is only a request; it does not end the borrow. Except for
 //! wake, calls belong to the Loop owner. Batch failures are reported per request.
 
+const builtin = @import("builtin");
 const t = @import("types.zig");
 const protocol = @import("core/protocol.zig");
 const errors = @import("error.zig");
@@ -16,6 +17,13 @@ pub const Driver = struct {
     context: *anyopaque,
     vtable: *const VTable,
     last_failure: ?Failure = null,
+    // Fault injection has no production storage and never replaces native driver state.
+    test_poll_hook: if (builtin.is_test) ?PollHook else void = if (builtin.is_test) null else {},
+
+    const PollHook = struct {
+        context: ?*anyopaque,
+        run: *const fn (?*anyopaque) Failure,
+    };
 
     /// Native controls return diagnostics before cleanup can overwrite thread-local codes.
     /// Every callback uses the owner thread except wake; the context address is stable.
@@ -275,6 +283,12 @@ pub const Driver = struct {
     /// Fill caller-owned event storage; duration is relative nanoseconds (null blocks,
     /// zero does not wait). Events retire native buffer access, not public result slots.
     pub fn poll(self: *Driver, output: []protocol.Event, duration: ?u64) Error!usize {
+        if (builtin.is_test) {
+            if (self.test_poll_hook) |hook| {
+                self.test_poll_hook = null;
+                return self.receive(usize, .{ .failure = hook.run(hook.context) });
+            }
+        }
         return self.receive(usize, self.vtable.poll(self.context, output, duration));
     }
 

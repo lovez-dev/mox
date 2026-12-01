@@ -15,6 +15,12 @@ pub const Handle = struct { index: u32, generation: u64 };
 
 /// Valid until the operation's terminal completion is consumed.
 pub const OpId = struct { index: u32, generation: u64 };
+
+/// Compare operation identities within one Loop; resource handles use a separate scope.
+pub fn sameOperation(a: OpId, b: OpId) bool {
+    return a.index == b.index and a.generation == b.generation;
+}
+
 pub const invalid_handle: Handle = .{ .index = none, .generation = 0 };
 
 pub const ResourceKind = enum { listener, tcp, udp, file };

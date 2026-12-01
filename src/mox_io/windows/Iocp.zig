@@ -8,6 +8,7 @@ const Arena = @import("../mem/Arena.zig");
 const Layout = @import("../mem/layout.zig").Layout;
 const Error = @import("../error.zig").Error;
 const Queue = @import("../core/queue.zig").Queue;
+const LocalSchedule = @import("../drivers/completion_schedule.zig");
 const Blocking = @import("../executor/Pool.zig");
 const file = @import("file_worker.zig");
 
@@ -603,22 +604,10 @@ const NativeBatch = struct {
 // Keep the scheduling policy independent of the native dequeue boundary for tests.
 const CompletionSchedule = struct {
     native_first: bool = false,
-    worker_first: bool = true,
+    local: LocalSchedule = .{},
 
     fn harvest(self: *CompletionSchedule, sources: anytype, output: []c.Event) usize {
-        if (output.len == 0) {
-            return 0;
-        }
-        const worker_first = self.worker_first;
-        self.worker_first = !worker_first;
-        const count = if (worker_first)
-            sources.harvestWorkers(output)
-        else
-            sources.harvestCompleted(output);
-        return count + if (worker_first)
-            sources.harvestCompleted(output[count..])
-        else
-            sources.harvestWorkers(output[count..]);
+        return self.local.harvest(sources, output);
     }
 
     fn poll(
@@ -652,13 +641,13 @@ const CompletionSchedule = struct {
     }
 };
 
-fn harvestWorkers(self: *Driver, output: []c.Event) usize {
+pub fn harvestWorkers(self: *Driver, output: []c.Event) usize {
     const count = self.workers.poll(output);
     self.counters.completions +|= count;
     return count;
 }
 
-fn harvestCompleted(self: *Driver, output: []c.Event) usize {
+pub fn harvestCompleted(self: *Driver, output: []c.Event) usize {
     var count: usize = 0;
     while (count < output.len) {
         output[count] = self.completed.pop() orelse break;
@@ -827,11 +816,11 @@ const TestCompletionSources = struct {
         return count;
     }
 
-    fn harvestWorkers(self: *TestCompletionSources, output: []c.Event) usize {
+    pub fn harvestWorkers(self: *TestCompletionSources, output: []c.Event) usize {
         return drain(&self.workers, output);
     }
 
-    fn harvestCompleted(self: *TestCompletionSources, output: []c.Event) usize {
+    pub fn harvestCompleted(self: *TestCompletionSources, output: []c.Event) usize {
         return drain(&self.completed, output);
     }
 

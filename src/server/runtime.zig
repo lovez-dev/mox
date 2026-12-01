@@ -2285,38 +2285,27 @@ test "server cleanup retains owned state across a poll failure and finishes reti
     };
     server.beginDrain(true);
 
-    const Driver = @TypeOf(server.loop.driver);
-    const PollFault = struct {
+    const RetainedState = struct {
         server: *Server,
-        original: Driver,
-        calls: usize = 0,
         retained: bool = false,
 
-        fn poll(
-            context: *anyopaque,
-            _: []io.testing.protocol.Event,
-            _: ?u64,
-        ) io.testing.errors.Outcome(usize) {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.calls += 1;
+        fn observe(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
             self.retained = self.server.connections.items.len == 1 and
                 self.server.listener_pending != 0 and self.server.budget.used != 0;
-            // Only this poll uses the injected context; restore native controls
-            // before the recovery path resumes polling and releasing resources.
-            self.server.loop.driver = self.original;
-            return .{ .failure = .{ .kind = error.NativeFailure } };
         }
     };
-    var fault: PollFault = .{ .server = &server, .original = server.loop.driver };
-    var vtable = server.loop.driver.vtable.*;
-    vtable.poll = PollFault.poll;
-    server.loop.driver.context = &fault;
-    server.loop.driver.vtable = &vtable;
+    var observed: RetainedState = .{ .server = &server };
+    var fault: io.testing.PollFailure = .{};
+    try fault.install(&server.loop, .{
+        .on_poll = .{ .context = &observed, .run = RetainedState.observe },
+    });
+    defer fault.deinit();
 
     server.deinit();
     initialized = false;
-    try std.testing.expectEqual(@as(usize, 1), fault.calls);
-    try std.testing.expect(fault.retained);
+    try std.testing.expect(fault.fired());
+    try std.testing.expect(observed.retained);
     try std.testing.expectEqual(@as(usize, 0), server.budget.used);
     try std.testing.expectEqual(@as(usize, 0), server.listener_pending);
 }

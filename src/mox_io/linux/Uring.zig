@@ -12,6 +12,7 @@ const Layout = @import("../mem/layout.zig").Layout;
 const Error = @import("../error.zig").Error;
 const Blocking = @import("../executor/Pool.zig");
 const Queue = @import("../core/queue.zig").Queue;
+const LocalSchedule = @import("../drivers/completion_schedule.zig");
 
 const Driver = @This();
 
@@ -45,6 +46,7 @@ immediate: Queue(u32),
 staged: Queue(u32),
 native_pending: usize = 0,
 immediate_turn: bool = false,
+schedule: LocalSchedule = .{},
 path: []u8,
 workers: Blocking = undefined,
 
@@ -474,14 +476,26 @@ fn decode(context: *Context, raw: u.Cqe) c.Event {
     return event;
 }
 
-// Alternating a slot between CQEs and inline results prevents either path from
-// starving with tiny output buffers. Bound raw CQE work as cancel/wake CQEs emit no result.
 fn harvest(self: *Driver, output: []c.Event) usize {
-    var count = self.workers.poll(output);
+    return self.schedule.harvest(self, output);
+}
+
+pub fn harvestWorkers(self: *Driver, output: []c.Event) usize {
+    const count = self.workers.poll(output);
     self.counters.completions +|= count;
+    return count;
+}
+
+// Alternate CQEs and inline results only when this group has output capacity.
+// Bound raw CQE work as cancel/wake CQEs emit no public retirement event.
+pub fn harvestCompleted(self: *Driver, output: []c.Event) usize {
+    if (output.len == 0) {
+        return 0;
+    }
+    var count: usize = 0;
     var native_limit = output.len;
     if (self.native_pending != 0 and self.immediate.count != 0) {
-        // Reserve one slot every other poll, including when output has just one slot.
+        // Reserve one slot every other group harvest, including single-slot output.
         self.immediate_turn = !self.immediate_turn;
         if (self.immediate_turn and count < native_limit) {
             native_limit -= 1;
@@ -575,31 +589,45 @@ fn flushStaged(self: *Driver) void {
 /// events. Inline completions must not bypass GETEVENTS while native work is pending.
 pub fn poll(self: *Driver, output: []c.Event, duration: ?u64) Error!usize {
     self.counters.polls +|= 1;
+    if (output.len == 0) {
+        return 0;
+    }
     self.flushStaged();
     self.poll_woken = false;
     self.armWake();
-    // DEFER_TASKRUN needs GETEVENTS even while immediate sends keep the owner busy.
-    if (self.immediate.count != 0 and self.native_pending != 0) {
-        self.ring.flushAndWait(0) catch |err| {
-            self.last_error = self.ring.last_error;
+    return pollRetirements(self, output, duration);
+}
+
+// Keep the fallible submission boundary before any public retirement is consumed.
+// The same control path is exercised by the simulated ring failure tests below.
+fn pollRetirements(sources: anytype, output: []c.Event, duration: ?u64) Error!usize {
+    if (output.len == 0) {
+        return 0;
+    }
+    sources.ring.flush() catch |err| {
+        sources.last_error = sources.ring.last_error;
+        return err;
+    };
+    // Workers can keep polls busy too; deferred native task work still needs GETEVENTS.
+    if (sources.native_pending != 0 and
+        (sources.immediate.count != 0 or sources.workers.hasPending()))
+    {
+        sources.ring.flushAndWait(0) catch |err| {
+            sources.last_error = sources.ring.last_error;
             return err;
         };
     }
 
-    const present = self.harvest(output);
-    // Return a harvested wake to the inbox owner before considering another wait.
-    if (present != 0 or self.poll_woken) {
-        self.ring.flush() catch |err| {
-            self.last_error = self.ring.last_error;
-            return err;
-        };
+    const present = sources.harvest(output);
+    // No fallible calls may follow a consumed public retirement or a wake return.
+    if (present != 0 or sources.poll_woken) {
         return present;
     }
-    self.ring.flushAndWait(duration) catch |err| {
-        self.last_error = self.ring.last_error;
+    sources.ring.flushAndWait(duration) catch |err| {
+        sources.last_error = sources.ring.last_error;
         return err;
     };
-    return self.harvest(output);
+    return sources.harvest(output);
 }
 
 pub fn stats(self: *const Driver) c.NativeStats {
@@ -610,4 +638,157 @@ comptime {
     if (@alignOf(Context) < 8 or @sizeOf(Message) != 56) {
         @compileError("invalid io_uring context ABI");
     }
+}
+
+// Simulate only the ring boundary and queued results; production poll uses the
+// same pollRetirements control flow without a runtime hook or extra allocation.
+const TestRetirementSources = struct {
+    const Ring = struct {
+        fail_flush: bool = false,
+        fail_wait: bool = false,
+        last_error: i32 = 0,
+        waited: bool = false,
+        wait_duration: ?u64 = 0,
+
+        fn flush(self: *Ring) Error!void {
+            if (self.fail_flush) {
+                self.last_error = 5;
+                return error.NativeFailure;
+            }
+        }
+
+        fn flushAndWait(self: *Ring, duration: ?u64) Error!void {
+            self.wait_duration = duration;
+            self.waited = self.waited or duration != 0;
+            try self.flush();
+            if (self.fail_wait) {
+                self.last_error = 12;
+                return error.NativeFailure;
+            }
+        }
+    };
+
+    ring: Ring = .{},
+    workers: struct {
+        pending: bool = false,
+
+        fn hasPending(self: *const @This()) bool {
+            return self.pending;
+        }
+    } = .{},
+    immediate: struct { count: usize },
+    native_pending: usize,
+    local_events: []const c.Event,
+    native_events: []const c.Event,
+    poll_woken: bool = false,
+    last_error: i32 = 0,
+
+    fn init(local: []const c.Event, native: []const c.Event) TestRetirementSources {
+        return .{
+            .immediate = .{ .count = local.len },
+            .native_pending = native.len,
+            .local_events = local,
+            .native_events = native,
+        };
+    }
+
+    fn drain(events: *[]const c.Event, output: []c.Event) usize {
+        const count = @min(events.len, output.len);
+        @memcpy(output[0..count], events.*[0..count]);
+        events.* = events.*[count..];
+        return count;
+    }
+
+    fn harvest(self: *TestRetirementSources, output: []c.Event) usize {
+        const native_count = drain(&self.native_events, output);
+        self.native_pending = self.native_events.len;
+        const local_count = drain(&self.local_events, output[native_count..]);
+        self.immediate.count = self.local_events.len;
+        return native_count + local_count;
+    }
+};
+
+test "flush failure preserves local and native retirements for one complete retry" {
+    const testing = @import("std").testing;
+    const local: c.Event = .{ .id = .{ .index = 1, .generation = 1 }, .bytes = 7 };
+    const native: c.Event = .{
+        .id = .{ .index = 2, .generation = 1 },
+        .status = .failed,
+        .native_error = 32,
+    };
+    var sources = TestRetirementSources.init(&.{local}, &.{native});
+    sources.ring.fail_flush = true;
+    var output: [2]c.Event = undefined;
+
+    try testing.expectError(error.NativeFailure, pollRetirements(&sources, &output, null));
+    try testing.expectEqualDeep(@as([]const c.Event, &.{local}), sources.local_events);
+    try testing.expectEqualDeep(@as([]const c.Event, &.{native}), sources.native_events);
+    try testing.expectEqual(@as(i32, 5), sources.last_error);
+    sources.ring.fail_flush = false;
+    const count = try pollRetirements(&sources, &output, null);
+
+    try testing.expectEqual(@as(usize, 2), count);
+    try testing.expectEqualDeep([_]c.Event{ native, local }, output);
+    try testing.expectEqual(@as(i32, 5), sources.last_error);
+    try testing.expect(!sources.ring.waited);
+    try testing.expectEqual(@as(usize, 0), try pollRetirements(&sources, &output, 0));
+}
+
+test "deferred task service failure preserves retirements and its diagnostic" {
+    const testing = @import("std").testing;
+    const local: c.Event = .{ .id = .{ .index = 1, .generation = 1 }, .bytes = 7 };
+    const native: c.Event = .{ .id = .{ .index = 2, .generation = 1 }, .status = .canceled };
+    var sources = TestRetirementSources.init(&.{local}, &.{native});
+    sources.ring.fail_wait = true;
+    var output: [2]c.Event = undefined;
+
+    try testing.expectError(error.NativeFailure, pollRetirements(&sources, &output, null));
+    try testing.expectEqualDeep(@as([]const c.Event, &.{local}), sources.local_events);
+    try testing.expectEqualDeep(@as([]const c.Event, &.{native}), sources.native_events);
+    try testing.expectEqual(@as(i32, 12), sources.last_error);
+    try testing.expectEqual(@as(?u64, 0), sources.ring.wait_duration);
+    sources.ring.fail_wait = false;
+    const count = try pollRetirements(&sources, &output, null);
+
+    try testing.expectEqual(@as(usize, 2), count);
+    try testing.expectEqualDeep([_]c.Event{ native, local }, output);
+    try testing.expectEqual(@as(i32, 12), sources.last_error);
+    try testing.expect(!sources.ring.waited);
+    try testing.expectEqual(@as(usize, 0), try pollRetirements(&sources, &output, 0));
+}
+
+test "empty retirement output skips ring submission and preserves queued results" {
+    const testing = @import("std").testing;
+    const local: c.Event = .{ .id = .{ .index = 1, .generation = 1 }, .bytes = 7 };
+    const native: c.Event = .{ .id = .{ .index = 2, .generation = 1 }, .bytes = 9 };
+    var sources = TestRetirementSources.init(&.{local}, &.{native});
+    sources.ring.fail_flush = true;
+
+    try testing.expectEqual(@as(usize, 0), try pollRetirements(&sources, &.{}, null));
+    try testing.expectEqualDeep(@as([]const c.Event, &.{local}), sources.local_events);
+    try testing.expectEqualDeep(@as([]const c.Event, &.{native}), sources.native_events);
+    try testing.expectEqual(@as(i32, 0), sources.last_error);
+    try testing.expect(!sources.ring.waited);
+}
+
+test "worker retirements cannot bypass deferred native task service" {
+    const testing = @import("std").testing;
+    const worker: c.Event = .{ .id = .{ .index = 1, .generation = 1 }, .bytes = 7 };
+    const native: c.Event = .{ .id = .{ .index = 2, .generation = 1 }, .bytes = 9 };
+    var sources = TestRetirementSources.init(&.{worker}, &.{native});
+    sources.immediate.count = 0;
+    sources.workers.pending = true;
+    sources.ring.fail_wait = true;
+    var output: [2]c.Event = undefined;
+
+    try testing.expectError(error.NativeFailure, pollRetirements(&sources, &output, null));
+    try testing.expectEqual(@as(?u64, 0), sources.ring.wait_duration);
+    try testing.expectEqualDeep(@as([]const c.Event, &.{worker}), sources.local_events);
+    try testing.expectEqualDeep(@as([]const c.Event, &.{native}), sources.native_events);
+    try testing.expectEqual(@as(i32, 12), sources.last_error);
+
+    sources.ring.fail_wait = false;
+    try testing.expectEqual(@as(usize, 2), try pollRetirements(&sources, &output, null));
+    try testing.expectEqualDeep([_]c.Event{ native, worker }, output);
+    try testing.expect(!sources.ring.waited);
 }

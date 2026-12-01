@@ -7,6 +7,7 @@ const Arena = @import("../mem/Arena.zig");
 const Layout = @import("../mem/layout.zig").Layout;
 const Queue = @import("../core/queue.zig").Queue;
 const Blocking = @import("../executor/Pool.zig");
+const CompletionSchedule = @import("completion_schedule.zig");
 
 pub const ReadyEvent = struct { cookie: usize, read: bool = false, write: bool = false };
 
@@ -44,6 +45,7 @@ pub fn Driver(comptime Native: type) type {
         // Epoll can defer one TCP receive until a send, another TCP receive, or the next poll.
         staged_read: ?*c.Request = null,
         completed: Queue(c.Event),
+        schedule: CompletionSchedule = .{},
         path: []u8,
         workers: Blocking = undefined,
 
@@ -420,8 +422,17 @@ pub fn Driver(comptime Native: type) type {
         }
 
         fn harvest(self: *Self, output: []c.Event) usize {
-            var count = self.workers.poll(output);
+            return self.schedule.harvest(self, output);
+        }
+
+        pub fn harvestWorkers(self: *Self, output: []c.Event) usize {
+            const count = self.workers.poll(output);
             self.counters.completions +|= count;
+            return count;
+        }
+
+        pub fn harvestCompleted(self: *Self, output: []c.Event) usize {
+            var count: usize = 0;
             while (count < output.len) {
                 output[count] = self.completed.pop() orelse break;
                 count += 1;
@@ -431,6 +442,9 @@ pub fn Driver(comptime Native: type) type {
 
         pub fn poll(self: *Self, output: []c.Event, duration: ?u64) Error!usize {
             self.counters.polls +|= 1;
+            if (output.len == 0) {
+                return 0;
+            }
             if (comptime @hasDecl(Native, "stage_reads") and Native.stage_reads) {
                 if (self.staged_read != null) {
                     self.retryBatchRead();

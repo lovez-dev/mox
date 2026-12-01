@@ -101,6 +101,22 @@ The runtime uses native socket and completion APIs instead of a separate network
 The HTTP/1.1 codec runs on the same loop, so request framing, I/O cancellation, and buffer
 retirement share one lifecycle. Deploy behind a TLS-terminating proxy for HTTPS.
 
+`Loop` owns operation identities, deadlines, cancellation reasons, partial-transfer progress,
+and resource retirement. Native close retries retain the resource until release is proven;
+a hidden descriptor from a failed open follows the same close policy before its terminal
+result becomes visible. Drivers report native retirement and preserve results across control
+errors. A cancellation request alone does not release borrowed buffers.
+
+`Executor` retains blocking jobs until their Loop client consumes the result; its per-Loop
+`Pool` reserves and drains that client lease. `Runtime` manages independent owner Loops and
+threads. Runtime admission and each Inbox use separate producer gates: both pins must span
+publication through the native wake call, and shutdown waits for admitted producers.
+
+`Stream` tracks direction and file cursor, `Group` tracks member results, and `Dispatcher`
+forwards a consumed result to its bound observers. A race can be ready while its losing
+operations still borrow buffers; cancel and consume them until the group is settled before
+reusing its storage. These adapters do not own the Loop or its native resources.
+
 Runtime state belongs to explicit instances. The sole process-wide mutable-state exception
 is an atomic gate that serializes Unix descriptor inheritance setup against library-managed
 process creation across independent loops. Making this gate local to a loop would allow
@@ -144,6 +160,31 @@ zig build test
 ```
 
 Optional check: `zig build check-extras` compiles additional I/O examples.
+
+`zig build test` also runs public I/O integration contracts with an explicit native backend:
+`epoll` on Linux, `iocp` on Windows, and `kqueue` on macOS/FreeBSD. Run them independently or
+select another backend with:
+
+```sh
+zig build test-io -Dio-backend=epoll
+zig build test-io -Dio-backend=uring
+zig build test-io -Dio-backend=iocp
+zig build test-io -Dio-backend=kqueue
+```
+
+Run each command on a compatible host. Explicit selections never fall back. Unavailable
+backends fail by default; `-Dio-allow-unavailable=true` explicitly skips them.
+Skipped tests are not runtime coverage. CI is configured for Linux, Windows, and macOS;
+FreeBSD needs a native run.
+Use `-Doptimize=ReleaseSafe` for the optimized safety build and `-Dio-test-filter=TCP` to run
+only matching I/O tests.
+
+Run the I/O consumer examples with:
+
+```sh
+zig build io-examples io-pipeline
+zig build io-runtime -- 2
+```
 
 ## License
 

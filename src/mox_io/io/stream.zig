@@ -2,6 +2,7 @@
 
 const t = @import("../types.zig");
 const Error = @import("../error.zig").Error;
+const sameOperation = @import("../core/values.zig").sameOperation;
 
 /// Owner-local borrowed view. Do not copy an active view or use multiple views to
 /// enforce ordering on one file; each view tracks only its own pending operations.
@@ -99,7 +100,7 @@ pub fn Stream(comptime LoopType: type) type {
 
         fn matches(expected: ?t.OpId, actual: t.OpId) bool {
             const id = expected orelse return false;
-            return id.index == actual.index and id.generation == actual.generation;
+            return sameOperation(id, actual);
         }
 
         /// Feed results from this stream's Loop before reusing its pending direction.

@@ -2,6 +2,7 @@
 
 const t = @import("../types.zig");
 const Error = @import("../error.zig").Error;
+const same = @import("../core/values.zig").sameOperation;
 
 pub const Mode = enum { all, any };
 
@@ -187,10 +188,6 @@ pub fn Group(comptime LoopType: type) type {
             self.winner = null;
             self.sealed = false;
             self.mode = mode;
-        }
-
-        fn same(a: t.OpId, b: t.OpId) bool {
-            return a.index == b.index and a.generation == b.generation;
         }
     };
 }

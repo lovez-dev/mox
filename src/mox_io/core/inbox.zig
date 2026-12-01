@@ -1,6 +1,7 @@
 //! Bounded multi-producer inbox with one owner-side consumer.
 
 const Error = @import("../error.zig").Error;
+const AdmissionGate = @import("admission_gate.zig");
 
 pub const Stats = struct {
     capacity: usize = 0,
@@ -17,7 +18,6 @@ pub const Stats = struct {
 pub fn Inbox(comptime Command: type) type {
     return struct {
         const Self = @This();
-        const closed_bit = @as(usize, 1) << (@bitSizeOf(usize) - 1);
 
         // Sequence numbers distinguish free and published cells across ring wraparound.
         pub const Cell = struct { sequence: usize, command: Command = undefined };
@@ -27,8 +27,8 @@ pub fn Inbox(comptime Command: type) type {
         // typical targets; sequence numbers, not these counters, publish each payload.
         tail: usize align(64) = 0,
         head: usize align(64) = 0,
-        // High bit seals admission; lower bits pin producers through their wake calls.
-        gate: usize align(64) = closed_bit,
+        // This gate pins queue publication through wake return, independently of Runtime admission.
+        gate: AdmissionGate align(64) = .{},
         wake_pending: u32 = 0,
 
         posted: u64 = 0,
@@ -39,37 +39,23 @@ pub fn Inbox(comptime Command: type) type {
 
         /// Storage is empty or a power of two; its address remains stable while producers run.
         pub fn init(self: *Self, storage: []Cell) void {
-            self.* = .{ .storage = storage, .gate = 0 };
+            self.* = .{ .storage = storage };
             for (storage, 0..) |*cell, index| {
                 cell.* = .{ .sequence = index };
             }
+            self.gate.open();
         }
 
         /// Seal before joining producers. The Loop must outlive every producer.
         pub fn seal(self: *Self) void {
-            _ = @atomicRmw(usize, &self.gate, .Or, closed_bit, .acq_rel);
+            self.gate.seal();
         }
 
         fn enter(self: *Self) Error!void {
-            var gate = @atomicLoad(usize, &self.gate, .acquire);
-            while (true) {
-                if (gate & closed_bit != 0) {
-                    _ = @atomicRmw(u64, &self.rejected, .Add, 1, .monotonic);
-                    return error.Closing;
-                }
-                if (@cmpxchgWeak(
-                    usize,
-                    &self.gate,
-                    gate,
-                    gate + 1,
-                    .acq_rel,
-                    .acquire,
-                )) |observed| {
-                    gate = observed;
-                } else {
-                    return;
-                }
-            }
+            self.gate.enter() catch |err| {
+                _ = @atomicRmw(u64, &self.rejected, .Add, 1, .monotonic);
+                return err;
+            };
         }
 
         /// Multi-producer admission copies Command only; any referenced data stays caller-
@@ -82,7 +68,7 @@ pub fn Inbox(comptime Command: type) type {
             comptime wake: fn (@TypeOf(context)) void,
         ) Error!void {
             try self.enter();
-            defer _ = @atomicRmw(usize, &self.gate, .Sub, 1, .release);
+            defer self.gate.leave();
             if (self.storage.len == 0) {
                 _ = @atomicRmw(u64, &self.rejected, .Add, 1, .monotonic);
                 return error.QueueFull;
@@ -184,8 +170,8 @@ pub fn Inbox(comptime Command: type) type {
 
         /// True only after claimed cells are consumed and every admitted producer returns.
         pub fn quiescent(self: *const Self) bool {
-            const gate = @atomicLoad(usize, &self.gate, .acquire);
-            if (gate & ~closed_bit != 0) {
+            const gate = self.gate.snapshot();
+            if (gate.active != 0) {
                 return false;
             }
             const tail = @atomicLoad(usize, &self.tail, .acquire);
@@ -195,7 +181,7 @@ pub fn Inbox(comptime Command: type) type {
 
         /// Concurrent approximate counters, not an atomic snapshot of the entire queue.
         pub fn stats(self: *const Self) Stats {
-            const gate = @atomicLoad(usize, &self.gate, .acquire);
+            const gate = self.gate.snapshot();
             return .{
                 .capacity = self.storage.len,
                 .queued = @atomicLoad(usize, &self.tail, .acquire) -%
@@ -205,8 +191,8 @@ pub fn Inbox(comptime Command: type) type {
                 .rejected = @atomicLoad(u64, &self.rejected, .monotonic),
                 .processed = self.processed,
                 .errors = self.errors,
-                .active_producers = gate & ~closed_bit,
-                .sealed = gate & closed_bit != 0,
+                .active_producers = gate.active,
+                .sealed = gate.sealed,
             };
         }
     };

@@ -2,6 +2,7 @@
 
 const t = @import("../types.zig");
 const Error = @import("../error.zig").Error;
+const AdmissionGate = @import("../core/admission_gate.zig");
 const mem = @import("../mem/allocator.zig");
 const Shared = @import("../mem/SharedTracking.zig");
 const MemoryStats = @import("../mem/Tracking.zig").Stats;
@@ -12,9 +13,6 @@ const Mutex = @import("../sync/mutex.zig").Mutex;
 const Condition = @import("../sync/condition.zig").Condition;
 const cpu = @import("cpu.zig");
 const os = @import("../system.zig");
-
-// The high bit closes admission; low bits pin producers until their native wake returns.
-const closed_bit = @as(usize, 1) << (@bitSizeOf(usize) - 1);
 
 /// Keep the Runtime stable until owners and external producers have finished.
 pub fn Runtime(comptime LoopType: type) type {
@@ -177,11 +175,11 @@ pub fn Runtime(comptime LoopType: type) type {
                         progressed = true;
                     }
 
-                    const gate = @atomicLoad(usize, &pool.gate, .acquire);
-                    const closing = gate & closed_bit != 0;
+                    const gate = pool.gate.snapshot();
+                    const closing = gate.sealed;
                     // Sealing admission does not discard accepted tasks or cancel producers
                     // mid-post.
-                    const producers_done = (gate & ~closed_bit) == 0;
+                    const producers_done = gate.active == 0;
                     if (closing and producers_done and self.queue.quiescent() and !stopping) {
                         self.queue.seal();
                         if (pool.hooks.stop) |callback| {
@@ -241,7 +239,9 @@ pub fn Runtime(comptime LoopType: type) type {
         condition: Condition = .{},
         owner: u64 = 0,
 
-        gate: usize align(64) = closed_bit,
+        // This gate pins task admission through publication and wake return across owner queues;
+        // each Inbox independently pins its own publication and wake lifetime.
+        gate: AdmissionGate align(64) = .{},
         next: usize align(64) = 0,
 
         ready: usize = 0,
@@ -382,7 +382,7 @@ pub fn Runtime(comptime LoopType: type) type {
             if (start_error == null) {
                 self.state = .running;
                 // Publish fully initialized queues/backends before allowing external producers.
-                @atomicStore(usize, &self.gate, 0, .release);
+                self.gate.open();
             }
             self.condition.broadcast();
             self.control.unlock();
@@ -395,36 +395,13 @@ pub fn Runtime(comptime LoopType: type) type {
             }
         }
 
-        // One atomic word couples closure with producer pins. A producer that wins this
-        // increment must finish publication and native wake before an owner may destroy them.
-        fn enter(self: *Self) Error!void {
-            var value = @atomicLoad(usize, &self.gate, .acquire);
-            while (true) {
-                if (value & closed_bit != 0) {
-                    return error.Closing;
-                }
-                if (@cmpxchgWeak(
-                    usize,
-                    &self.gate,
-                    value,
-                    value + 1,
-                    .acq_rel,
-                    .acquire,
-                )) |observed| {
-                    value = observed;
-                } else {
-                    return;
-                }
-            }
-        }
-
         /// Tries queues in round-robin order. Success returns the selected owner index.
         /// The task is copied, not the data its pointers reference. Keep referenced context
         /// alive through task execution and any I/O it admits; failed admission retains nothing.
         pub fn post(self: *Self, task: Task) Error!usize {
-            try self.enter();
+            try self.gate.enter();
             // The pin covers queue publication and wake, including failed admission attempts.
-            defer _ = @atomicRmw(usize, &self.gate, .Sub, 1, .release);
+            defer self.gate.leave();
             const first = @atomicRmw(usize, &self.next, .Add, 1, .monotonic) % self.workers.len;
             for (0..self.workers.len) |offset| {
                 const index = (first + offset) % self.workers.len;
@@ -444,8 +421,8 @@ pub fn Runtime(comptime LoopType: type) type {
         /// Affinity never migrates handles between Loops. Use the returned/selected owner
         /// for every subsequent operation on that connection and its application state.
         pub fn postTo(self: *Self, index: usize, task: Task) Error!void {
-            try self.enter();
-            defer _ = @atomicRmw(usize, &self.gate, .Sub, 1, .release);
+            try self.gate.enter();
+            defer self.gate.leave();
             if (index >= self.workers.len) {
                 return error.InvalidOptions;
             }
@@ -455,7 +432,7 @@ pub fn Runtime(comptime LoopType: type) type {
 
         /// Thread-safe and idempotent. Accepted tasks run before cancellation/drain.
         pub fn shutdown(self: *Self) void {
-            _ = @atomicRmw(usize, &self.gate, .Or, closed_bit, .acq_rel);
+            self.gate.seal();
             for (self.workers) |*worker| {
                 worker.wakeLive();
             }

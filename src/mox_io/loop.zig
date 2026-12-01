@@ -6,6 +6,7 @@ const Outcome = @import("error.zig").Outcome;
 const op = @import("core/operation.zig");
 const res = @import("core/resource.zig");
 const timers = @import("core/timer.zig");
+const CloseQueue = @import("core/close_queue.zig");
 const Queue = @import("core/queue.zig").Queue;
 const common = @import("core/protocol.zig");
 const Driver = @import("backend.zig").Driver;
@@ -92,9 +93,7 @@ pub fn Engine(comptime Backend: type) type {
         native_final: common.NativeStats = .{},
 
         // Close retries retain resource ownership until the native descriptor retires.
-        retry_head: u32 = t.none,
-        retry_tail: u32 = t.none,
-        retry_count: u32 = 0,
+        close_retries: CloseQueue = .{},
 
         pub const Counters = struct {
             submissions: u64 = 0,
@@ -308,7 +307,7 @@ pub fn Engine(comptime Backend: type) type {
                 .bytes_written = self.counters.bytes_written,
                 .close_failures = self.counters.close_failures,
                 .close_retries = self.counters.close_retries,
-                .closes_pending_retry = self.retry_count,
+                .closes_pending_retry = self.close_retries.count,
                 .last_close_error = self.counters.last_close_error,
             };
         }
@@ -1174,20 +1173,21 @@ pub fn Engine(comptime Backend: type) type {
 
         fn requestCancel(self: *Self, id: t.OpId, reason: t.Status) Error!t.CancelResult {
             const slot = try self.operations.get(id);
-            if (slot.state == .completed) {
-                return .already_completed;
+            const action = slot.requestCancel(
+                reason,
+                self.operations.requests[id.index].kind == .timer,
+            );
+            switch (action) {
+                .already_completed => return .already_completed,
+                .already_requested => return .requested,
+                else => {},
             }
-            // The first cancel/deadline reason wins over a later native outcome.
-            if (slot.reason != null) {
-                return .requested;
-            }
-            slot.reason = reason;
             self.deadlines.remove(id.index);
-            if (slot.state == .queued or self.operations.requests[id.index].kind == .timer) {
-                self.finish(.{ .id = id, .status = reason });
-            } else if (slot.state != .retiring) {
-                // Cancellation is terminal only after the backend retires buffer access.
-                self.driver.cancel(id);
+            switch (action) {
+                .complete => self.finish(.{ .id = id, .status = reason }),
+                .cancel_native => self.driver.cancel(id),
+                .retiring => {},
+                .already_completed, .already_requested => unreachable,
             }
             return .requested;
         }
@@ -1243,15 +1243,8 @@ pub fn Engine(comptime Backend: type) type {
         pub fn close(self: *Self, handle: t.Handle, options: t.CloseOptions) Error!void {
             try self.checkOwner();
             const resource = try self.resources.get(handle);
-            if (resource.state == .closed) {
+            if (!try resource.beginClose(options.tag)) {
                 return;
-            }
-            if (resource.state == .reserved or resource.state == .opening) {
-                return error.InvalidState;
-            }
-            if (resource.state == .open) {
-                resource.state = .closing;
-                resource.close_tag = options.tag;
             }
             if (options.mode == .cancel) {
                 // Walk only this resource's active operations, saving the next link first.
@@ -1269,23 +1262,16 @@ pub fn Engine(comptime Backend: type) type {
 
         fn finishClose(self: *Self, index: u32) Error!void {
             const resource = &self.resources.slots[index];
-            if (resource.state != .closing) {
-                return;
-            }
-            if (resource.close_submitted) {
-                return;
-            }
-            if (resource.retry_queued) {
-                return error.NativeFailure;
-            }
-            const result = if (resource.unpublished)
-                self.driver.closeNative(resource.native, resource.kind)
-            else
-                self.driver.detach(
+            const result = switch (resource.closeAction()) {
+                .none => return,
+                .retry => return error.NativeFailure,
+                .close_native => self.driver.closeNative(resource.native, resource.kind),
+                .detach => self.driver.detach(
                     self.resources.handle(index),
                     resource.native,
                     resource.kind,
-                );
+                ),
+            };
             if (result.pending) {
                 resource.close_submitted = true;
                 return;
@@ -1303,9 +1289,7 @@ pub fn Engine(comptime Backend: type) type {
                 self.counters.close_failures +|= 1;
                 self.counters.last_close_error = native_error;
             }
-            resource.close_error = native_error;
-            resource.native = t.invalid_native;
-            resource.state = .closed;
+            resource.retireClose(native_error);
             if (resource.unpublished) {
                 self.resources.release(index);
                 return;
@@ -1344,43 +1328,17 @@ pub fn Engine(comptime Backend: type) type {
         // Retain the native resource after failed release and delay retry by one millisecond;
         // a tight retry loop would starve I/O while still failing to prove ownership release.
         fn retryClose(self: *Self, index: u32, native_error: i32) void {
-            const resource = &self.resources.slots[index];
             self.counters.close_failures +|= 1;
             self.counters.last_close_error = native_error;
-            if (resource.retry_queued) {
-                return;
-            }
-            resource.retry_queued = true;
-            resource.retry_at = self.now() +| 1_000_000;
-            resource.next = t.none;
-            if (self.retry_tail != t.none) {
-                self.resources.slots[self.retry_tail].next = index;
-            } else {
-                self.retry_head = index;
-            }
-            self.retry_tail = index;
-            self.retry_count += 1;
+            self.close_retries.schedule(self.resources.slots, index, self.now());
         }
 
         fn retryCloses(self: *Self, current_time: u64) void {
             // A retry may append itself again; bound this pass to the original queue size.
-            const count = self.retry_count;
+            const count = self.close_retries.count;
             for (0..count) |_| {
-                if (self.retry_head == t.none) {
+                const index = self.close_retries.takeReady(self.resources.slots, current_time) orelse
                     break;
-                }
-                const index = self.retry_head;
-                const resource = &self.resources.slots[index];
-                if (resource.retry_at > current_time) {
-                    break;
-                }
-                self.retry_head = resource.next;
-                if (self.retry_head == t.none) {
-                    self.retry_tail = t.none;
-                }
-                self.retry_count -= 1;
-                resource.retry_queued = false;
-                resource.next = t.none;
                 self.counters.close_retries +|= 1;
                 self.finishClose(index) catch |err| {
                     // Native release errors are recorded and queued for retry by finishClose.
@@ -1420,29 +1378,8 @@ pub fn Engine(comptime Backend: type) type {
             }
             const request = &self.operations.requests[event.id.index];
             self.deadlines.remove(event.id.index);
-            slot.progress += event.bytes;
             const status = slot.reason orelse event.status;
-            // A full transfer reuses its slot only after the native request has retired.
-            const remaining = @max(request.read_buffer.len, request.write_buffer.len);
-            if (request.kind != .work and event.bytes > remaining) {
-                @panic("backend returned an invalid transfer length");
-            }
-            if (slot.reason == null and
-                event.status == .ok and
-                request.full and
-                event.bytes != 0 and
-                event.bytes < remaining)
-            {
-                if (request.read_buffer.len != 0) {
-                    request.read_buffer = request.read_buffer[event.bytes..];
-                }
-                if (request.write_buffer.len != 0) {
-                    request.write_buffer = request.write_buffer[event.bytes..];
-                }
-                if (request.kind == .read or request.kind == .write) {
-                    request.offset += event.bytes;
-                }
-                slot.state = .queued;
+            if (slot.advance(request, event.bytes, event.status)) {
                 if (request.options.deadline) |deadline| {
                     self.deadlines.add(event.id.index, deadline);
                 }
@@ -1468,6 +1405,7 @@ pub fn Engine(comptime Backend: type) type {
             if (request.kind == .open and self.finishOpen(event, &result)) {
                 return;
             }
+            const remaining = @max(request.read_buffer.len, request.write_buffer.len);
             if (request.full and status == .ok and remaining != 0 and event.bytes == 0) {
                 result.status = .failed;
                 result.failure = .{ .kind = error.NoProgress };
@@ -1509,10 +1447,7 @@ pub fn Engine(comptime Backend: type) type {
         // Keep rejected native ownership even though no public handle was returned.
         fn discardNative(self: *Self, index: u32, native: usize, kind: t.ResourceKind) void {
             const resource = &self.resources.slots[index];
-            resource.state = .closing;
-            resource.kind = kind;
-            resource.native = native;
-            resource.unpublished = true;
+            resource.retainUnpublished(native, kind);
             self.finishClose(index) catch |err| {
                 if (err != error.NativeFailure) {
                     @panic("unexpected unpublished close failure");
@@ -1569,9 +1504,7 @@ pub fn Engine(comptime Backend: type) type {
             if (result.opened == null and event.accepted_native != t.invalid_native) {
                 // Hide an unwanted descriptor until its asynchronous close also retires.
                 const resource = &self.resources.slots[request.handle.index];
-                resource.native = event.accepted_native;
-                resource.state = .closing;
-                resource.opening_operation = event.id.index;
+                resource.retainOpening(event.accepted_native, event.id.index);
                 self.operations.results[event.id.index] = result.*;
                 slot.state = .retiring;
                 self.releaseResource(request.handle.index, event.id.index);
@@ -1628,7 +1561,7 @@ pub fn Engine(comptime Backend: type) type {
             try self.checkOwner();
             const inbox_progress = self.drainInbox();
             // Only scheduled work needs a fresh timestamp before submissions.
-            if (self.deadlines.peek() != null or self.retry_head != t.none) {
+            if (self.deadlines.peek() != null or self.close_retries.count != 0) {
                 self.tick(self.clock.sample());
                 self.retryCloses(self.cachedNow());
             }
@@ -1643,7 +1576,7 @@ pub fn Engine(comptime Backend: type) type {
             // Only a potentially blocking absolute wait needs a pre-wait timestamp.
             // Scheduled work still needs fresh time even when completions are queued.
             const current_time = if ((timed_wait and !immediate) or self.deadlines.peek() != null or
-                self.retry_head != t.none)
+                self.close_retries.count != 0)
                 self.clock.sample()
             else
                 self.cachedNow();
@@ -1715,8 +1648,8 @@ pub fn Engine(comptime Backend: type) type {
                 const delay = entry.deadline -| current_time;
                 duration = if (duration) |current| @min(current, delay) else delay;
             }
-            if (self.retry_head != t.none) {
-                const delay = self.resources.slots[self.retry_head].retry_at -| current_time;
+            if (self.close_retries.deadline(self.resources.slots)) |deadline| {
+                const delay = deadline -| current_time;
                 duration = if (duration) |current| @min(current, delay) else delay;
             }
             return duration;

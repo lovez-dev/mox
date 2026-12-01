@@ -95,4 +95,5 @@ pub const testing = if (@import("builtin").is_test) @import("testing.zig") else 
 
 test {
     _ = @import("loop.zig");
+    _ = @import("testing.zig");
 }

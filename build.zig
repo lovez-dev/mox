@@ -37,13 +37,13 @@ pub fn build(b: *std.Build) void {
     b.default_step = check;
     const check_extras = b.step("check-extras", "Compile advanced I/O examples");
     const fmt = b.addFmt(.{
-        .paths = &.{ "build.zig", "build.zig.zon", "build", "src", "examples", "tools" },
+        .paths = &.{ "build.zig", "build.zig.zon", "build", "src", "tests", "examples", "tools" },
         .check = true,
     });
     check.dependOn(&fmt.step);
     check_extras.dependOn(&fmt.step);
     const unit_tests = b.addTest(.{ .name = "mox-tests", .root_module = mox });
-    const test_step = b.step("test", "Run source unit tests and template validation");
+    const test_step = b.step("test", "Run unit, I/O integration and template tests");
     const template_negative = b.step(
         "test-template-errors",
         "Verify rejected template syntax, models and HTML contexts",
@@ -60,6 +60,7 @@ pub fn build(b: *std.Build) void {
     // Separate semantic checks avoid linking cross-target test executables.
     check.dependOn(&b.addTest(.{ .name = "check-mox-io-tests", .root_module = io }).step);
     check.dependOn(&b.addTest(.{ .name = "check-mox-tests", .root_module = mox }).step);
+    @import("build/io_tests.zig").add(b, io, target, optimize, check, test_step);
 
     const example = b.addExecutable(.{
         .name = "mox-example",

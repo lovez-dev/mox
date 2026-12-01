@@ -105,6 +105,11 @@ pub fn cancel(self: *Pool, id: t.OpId) void {
     }
 }
 
+/// Owner-side check includes completed jobs whose retirement events are not yet consumed.
+pub fn hasPending(self: *const Pool) bool {
+    return self.pending != 0;
+}
+
 pub fn poll(self: *Pool, output: []c.Event) usize {
     if (self.pending == 0 or output.len == 0) {
         return 0;
