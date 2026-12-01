@@ -34,12 +34,23 @@ jobs:
             optimize: Debug
             suite: windows
             backend: iocp
-          - os: macos-latest
+          - os: macos-15
             optimize: Debug
             suite: macos
             backend: kqueue
     steps:
       - uses: actions/checkout@v4
+      - name: Select macOS SDK for Zig 0.14.1
+        if: runner.os == 'macOS'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+        run: |
+          # Keep the system SDK compatible with the pinned Zig toolchain.
+          test -d "$DEVELOPER_DIR"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.14.1
