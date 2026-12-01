@@ -73,7 +73,7 @@ pub fn File(comptime LoopType: type) type {
 
         /// Borrow this handle with an adapter-local cursor; no descriptor is duplicated.
         /// Feed results to the adapter before submitting another cursor-based operation.
-        pub fn stream(self: Self, offset: u64) @import("../io/stream.zig").Stream(LoopType) {
+        pub fn stream(self: Self, offset: u64) @import("../stream.zig").Stream(LoopType) {
             return .file(self.loop, self.handle, offset);
         }
     };

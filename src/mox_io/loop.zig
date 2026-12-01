@@ -21,7 +21,7 @@ const Arena = @import("mem/Arena.zig");
 const Layout = @import("mem/layout.zig").Layout;
 const os = @import("system.zig");
 const Stats = @import("stats.zig").Stats;
-const Clock = @import("time/Clock.zig");
+const Clock = @import("Clock.zig");
 
 // Completion nodes encode either an operation index or a reserved resource-close index.
 const close_bit: u64 = @as(u64, 1) << 63;
@@ -141,7 +141,7 @@ pub fn Engine(comptime Backend: type) type {
             if (options.path_capacity == 0) {
                 return error.InvalidOptions;
             }
-            _ = try common.workerCapacity(options);
+            _ = try common.workerCapacity(options.operations, options.resources);
             if (options.inbox != 0 and options.inbox & (options.inbox - 1) != 0) {
                 return error.InvalidOptions;
             }

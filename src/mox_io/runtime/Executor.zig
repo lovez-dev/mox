@@ -1,14 +1,14 @@
 //! A fixed-capacity blocking executor shared by multiple Loop owners.
 
 const t = @import("../core/values.zig");
-const c = @import("../core/execution.zig");
+const c = @import("../core/protocol.zig");
 const mem = @import("../mem/allocator.zig");
 const Tracking = @import("../mem/Tracking.zig");
 const Arena = @import("../mem/Arena.zig");
 const Layout = @import("../mem/layout.zig").Layout;
-const Mutex = @import("../sync/mutex.zig").Mutex;
-const Condition = @import("../sync/condition.zig").Condition;
-const Thread = @import("../sync/thread.zig").Thread;
+const Mutex = @import("../sync.zig").Mutex;
+const Condition = @import("../sync.zig").Condition;
+const Thread = @import("../sync.zig").Thread;
 const Queue = @import("../core/queue.zig").Queue;
 const Error = @import("../error.zig").Error;
 

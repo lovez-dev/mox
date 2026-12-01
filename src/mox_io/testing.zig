@@ -6,9 +6,9 @@ pub fn Runtime(comptime Backend: type) type {
     return @import("runtime/pool.zig").Runtime(Loop(Backend));
 }
 
-pub const Stream = @import("io/stream.zig").Stream;
-pub const Group = @import("io/group.zig").Group;
-pub const Dispatcher = @import("io/dispatch.zig").Dispatcher;
+pub const Stream = @import("stream.zig").Stream;
+pub const Group = @import("group.zig").Group;
+pub const Dispatcher = @import("dispatch.zig").Dispatcher;
 pub const Socket = @import("net/socket.zig").Socket;
 pub const Udp = @import("net/udp.zig").Udp;
 pub const Dial = @import("net/dial.zig").Dial;

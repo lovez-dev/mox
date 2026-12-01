@@ -2,8 +2,8 @@
 
 const t = @import("types.zig");
 const Error = @import("error.zig").Error;
-const Mutex = @import("sync/mutex.zig").Mutex;
-const Pipe = @import("io/Pipe.zig");
+const Mutex = @import("sync.zig").Mutex;
+const Pipe = @import("Pipe.zig");
 
 const native_process = if (@import("builtin").os.tag == .windows)
     @import("windows/process.zig")

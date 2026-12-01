@@ -1,8 +1,8 @@
 //! Allocation-free stream adapters over the completion API.
 
-const t = @import("../types.zig");
-const Error = @import("../error.zig").Error;
-const sameOperation = @import("../core/values.zig").sameOperation;
+const t = @import("types.zig");
+const Error = @import("error.zig").Error;
+const sameOperation = @import("core/values.zig").sameOperation;
 
 /// Owner-local borrowed view. Do not copy an active view or use multiple views to
 /// enforce ordering on one file; each view tracks only its own pending operations.

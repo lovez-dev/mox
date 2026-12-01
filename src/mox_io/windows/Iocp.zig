@@ -9,7 +9,7 @@ const Layout = @import("../mem/layout.zig").Layout;
 const Error = @import("../error.zig").Error;
 const Queue = @import("../core/queue.zig").Queue;
 const LocalSchedule = @import("../drivers/completion_schedule.zig");
-const Blocking = @import("../executor/Pool.zig");
+const Blocking = @import("../runtime/ExecutorPool.zig");
 const file = @import("file_worker.zig");
 
 const Driver = @This();

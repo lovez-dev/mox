@@ -5,7 +5,7 @@ const posix_abi = @import("abi.zig");
 const errors = @import("../error.zig");
 const Options = @import("../process.zig").Options;
 const Termination = @import("../process.zig").Termination;
-const Pipe = @import("../io/Pipe.zig");
+const Pipe = @import("../Pipe.zig");
 
 const Error = errors.Error;
 const native_error = @import("../native_error.zig");

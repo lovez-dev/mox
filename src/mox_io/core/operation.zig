@@ -74,7 +74,7 @@ pub const Slot = struct {
     }
 };
 
-pub const Request = @import("execution.zig").Request;
+pub const Request = @import("protocol.zig").Request;
 
 pub const Store = struct {
     slots: []Slot,

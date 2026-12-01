@@ -6,7 +6,7 @@ const Error = @import("../error.zig").Error;
 const Arena = @import("../mem/Arena.zig");
 const Layout = @import("../mem/layout.zig").Layout;
 const Queue = @import("../core/queue.zig").Queue;
-const Blocking = @import("../executor/Pool.zig");
+const Blocking = @import("../runtime/ExecutorPool.zig");
 const CompletionSchedule = @import("completion_schedule.zig");
 
 pub const ReadyEvent = struct { cookie: usize, read: bool = false, write: bool = false };

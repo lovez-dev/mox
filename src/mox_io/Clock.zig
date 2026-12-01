@@ -1,6 +1,6 @@
 //! Owner-local monotonic clock sampling.
 
-const Native = @import("../system.zig").native.ClockState;
+const Native = @import("system.zig").native.ClockState;
 
 const Clock = @This();
 

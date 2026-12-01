@@ -10,7 +10,7 @@ const files = @import("file.zig");
 const Arena = @import("../mem/Arena.zig");
 const Layout = @import("../mem/layout.zig").Layout;
 const Error = @import("../error.zig").Error;
-const Blocking = @import("../executor/Pool.zig");
+const Blocking = @import("../runtime/ExecutorPool.zig");
 const Queue = @import("../core/queue.zig").Queue;
 const LocalSchedule = @import("../drivers/completion_schedule.zig");
 
@@ -89,12 +89,13 @@ pub fn available() bool {
 
 /// Checks whether the configured operations and resources fit in a ring.
 pub fn supportsCapacity(options: t.Options) bool {
-    _ = u.capacity(c.workerCapacity(options) catch return false) catch return false;
+    const capacity = c.workerCapacity(options.operations, options.resources) catch return false;
+    _ = u.capacity(capacity) catch return false;
     return true;
 }
 
 pub fn layout(sizer: *Layout, options: t.Options) Error!void {
-    const capacity = try c.workerCapacity(options);
+    const capacity = try c.workerCapacity(options.operations, options.resources);
     _ = try u.capacity(capacity);
     try sizer.add(Context, capacity);
     try sizer.add(u32, capacity);
@@ -108,11 +109,12 @@ pub fn layout(sizer: *Layout, options: t.Options) Error!void {
 }
 
 pub fn init(self: *Driver, arena: *Arena, options: t.Options, requests: []c.Request) Error!void {
+    const capacity = try c.workerCapacity(options.operations, options.resources);
     self.* = .{
         .ring = .{},
-        .contexts = try arena.allocate(Context, try c.workerCapacity(options)),
-        .immediate = .{ .storage = try arena.allocate(u32, try c.workerCapacity(options)) },
-        .staged = .{ .storage = try arena.allocate(u32, try c.workerCapacity(options)) },
+        .contexts = try arena.allocate(Context, capacity),
+        .immediate = .{ .storage = try arena.allocate(u32, capacity) },
+        .staged = .{ .storage = try arena.allocate(u32, capacity) },
         .requests = requests,
         .path = try arena.allocate(u8, options.path_capacity),
         .close_requests = try arena.allocate(c.Request, options.resources),
@@ -126,7 +128,7 @@ pub fn init(self: *Driver, arena: *Arena, options: t.Options, requests: []c.Requ
     for (self.contexts) |*context| {
         context.* = .{};
     }
-    try self.ring.init(try u.capacity(try c.workerCapacity(options)));
+    try self.ring.init(try u.capacity(capacity));
     errdefer self.ring.deinit();
     if (self.fixed_files.len != 0) {
         for (self.fixed_files) |*descriptor| {

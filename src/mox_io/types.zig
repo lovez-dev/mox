@@ -37,7 +37,7 @@ pub const BackendInfo = struct {
 pub const ExecutorSelection = union(enum) {
     disabled,
     threads: u32,
-    shared: *@import("executor/Executor.zig"),
+    shared: *@import("runtime/Executor.zig"),
 };
 
 /// Backlog is a positive, signed-32-bit native queue bound.

@@ -19,7 +19,7 @@ pending: usize = 0,
 
 fn ownedOptions(options: t.Options) Error!Executor.Options {
     return .{
-        .jobs = try c.workerCapacity(options),
+        .jobs = try c.workerCapacity(options.operations, options.resources),
         .clients = 1,
         .threads = switch (options.executor) {
             .threads => |count| count,
@@ -53,7 +53,7 @@ pub fn init(
         .disabled => {},
         .shared => |executor| {
             self.client = try executor.attach(
-                try c.workerCapacity(options),
+                try c.workerCapacity(options.operations, options.resources),
                 options.path_capacity,
                 perform,
                 context,

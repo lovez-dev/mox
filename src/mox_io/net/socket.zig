@@ -94,7 +94,7 @@ pub fn Socket(comptime LoopType: type) type {
 
         /// Create a borrowed view, not a second socket owner. Route its operation results
         /// through Stream.complete before reusing the view's pending directions.
-        pub fn stream(self: Self) @import("../io/stream.zig").Stream(LoopType) {
+        pub fn stream(self: Self) @import("../stream.zig").Stream(LoopType) {
             return .socket(self.loop, self.handle);
         }
     };

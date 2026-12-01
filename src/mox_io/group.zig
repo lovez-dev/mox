@@ -1,8 +1,8 @@
 //! Caller-owned operation groups; unrelated completions remain visible to callers.
 
-const t = @import("../types.zig");
-const Error = @import("../error.zig").Error;
-const same = @import("../core/values.zig").sameOperation;
+const t = @import("types.zig");
+const Error = @import("error.zig").Error;
+const same = @import("core/values.zig").sameOperation;
 
 pub const Mode = enum { all, any };
 

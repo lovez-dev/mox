@@ -10,11 +10,7 @@ pub const mem = struct {
     pub const bytes = @import("mem/bytes.zig");
 };
 
-pub const runtime = struct {
-    pub const panic = @import("bootstrap/panic.zig");
-    pub const Boot = @import("bootstrap/entry.zig").Boot;
-    pub const memory = @import("bootstrap/builtins.zig");
-};
+pub const runtime = @import("runtime/startup.zig");
 
 pub const types = @import("types.zig");
 
@@ -37,12 +33,12 @@ pub const BackendInfo = types.BackendInfo;
 pub const Stats = @import("stats.zig").Stats;
 
 pub const Options = types.Options;
-pub const Executor = @import("executor/Executor.zig");
+pub const Executor = @import("runtime/Executor.zig");
 
 pub const ExecutorSelection = types.ExecutorSelection;
 pub const Loop = @import("loop.zig").Loop;
 pub const Runtime = @import("runtime/pool.zig").Runtime(Loop);
-pub const Clock = @import("time/Clock.zig");
+pub const Clock = @import("Clock.zig");
 
 /// Fresh monotonic nanoseconds, suitable for absolute operation deadlines.
 pub const now = @import("system.zig").now;
@@ -52,11 +48,7 @@ pub const console = struct {
     pub const writeError = @import("system.zig").writeStderr;
 };
 
-pub const sync = struct {
-    pub const Thread = @import("sync/thread.zig").Thread;
-    pub const Mutex = @import("sync/mutex.zig").Mutex;
-    pub const Condition = @import("sync/condition.zig").Condition;
-};
+pub const sync = @import("sync.zig");
 
 pub const fs = @import("fs/root.zig");
 
@@ -71,12 +63,12 @@ pub const Socket = net.Socket;
 pub const File = fs.File;
 pub const Dial = net.Dial;
 pub const Udp = net.Udp;
-pub const Stream = @import("io/stream.zig").Stream(Loop);
-pub const Group = @import("io/group.zig").Group(Loop);
-pub const Dispatcher = @import("io/dispatch.zig").Dispatcher(Loop);
-pub const GroupEntry = @import("io/group.zig").Entry;
-pub const GroupMode = @import("io/group.zig").Mode;
-pub const Pipe = @import("io/Pipe.zig");
+pub const Stream = @import("stream.zig").Stream(Loop);
+pub const Group = @import("group.zig").Group(Loop);
+pub const Dispatcher = @import("dispatch.zig").Dispatcher(Loop);
+pub const GroupEntry = @import("group.zig").Entry;
+pub const GroupMode = @import("group.zig").Mode;
+pub const Pipe = @import("Pipe.zig");
 pub const process = @import("process.zig");
 
 pub const net = struct {
@@ -88,7 +80,7 @@ pub const net = struct {
     pub const Udp = @import("net/udp.zig").Udp(Loop);
 };
 
-pub const fmt = @import("fmt/number.zig");
+pub const fmt = @import("number.zig");
 
 /// Deterministic driver injection and white-box fixtures are not a production API.
 pub const testing = if (@import("builtin").is_test) @import("testing.zig") else struct {};

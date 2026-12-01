@@ -1,8 +1,8 @@
 //! Fixed-capacity owner-thread fanout for completion-driven adapters and groups.
 
-const t = @import("../types.zig");
-const Error = @import("../error.zig").Error;
-const system = @import("../system.zig");
+const t = @import("types.zig");
+const Error = @import("error.zig").Error;
+const system = @import("system.zig");
 
 /// Bind long-lived adapter state once instead of manually forwarding every result.
 /// Receivers may observe the same operation (for example, a Stream and a Group).

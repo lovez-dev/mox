@@ -1,7 +1,7 @@
 //! Portable, case-sensitive paths shared by the memory filesystems.
 
 const bytes = @import("../mem/bytes.zig");
-const utf8_decoder = @import("../text/utf8.zig");
+const utf8_decoder = @import("../utf8.zig");
 
 pub const max_length = 4096;
 

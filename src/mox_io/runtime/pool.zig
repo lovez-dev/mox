@@ -8,9 +8,9 @@ const Shared = @import("../mem/SharedTracking.zig");
 const MemoryStats = @import("../mem/Tracking.zig").Stats;
 const Layout = @import("../mem/layout.zig").Layout;
 const Arena = @import("../mem/Arena.zig");
-const Thread = @import("../sync/thread.zig").Thread;
-const Mutex = @import("../sync/mutex.zig").Mutex;
-const Condition = @import("../sync/condition.zig").Condition;
+const Thread = @import("../sync.zig").Thread;
+const Mutex = @import("../sync.zig").Mutex;
+const Condition = @import("../sync.zig").Condition;
 const cpu = @import("cpu.zig");
 const os = @import("../system.zig");
 

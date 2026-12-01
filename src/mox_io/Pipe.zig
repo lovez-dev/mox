@@ -1,12 +1,12 @@
 //! Anonymous byte pipes. Transfers run on workers and retain caller-owned endpoints.
 
-const t = @import("../types.zig");
-const Error = @import("../error.zig").Error;
+const t = @import("types.zig");
+const Error = @import("error.zig").Error;
 
 const native_pipe = if (@import("builtin").os.tag == .windows)
-    @import("../windows/pipe.zig")
+    @import("windows/pipe.zig")
 else
-    @import("../unix/pipe.zig");
+    @import("unix/pipe.zig");
 const Pipe = @This();
 
 pub const Direction = enum { read, write };

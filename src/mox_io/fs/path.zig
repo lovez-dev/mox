@@ -1,7 +1,7 @@
 //! Native path conversion and portable virtual path utilities.
 
 const Error = @import("../error.zig").Error;
-const utf8 = @import("../text/utf8.zig");
+const utf8 = @import("../utf8.zig");
 pub const virtual = @import("virtual_path.zig");
 
 /// Native pathname commands require a nonempty, NUL-free borrowed string.
