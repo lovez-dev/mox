@@ -88,50 +88,107 @@ pub fn transfer(native: usize, input: []u8, output: []const u8, reading: bool) e
     if (length == 0) {
         return .{ .value = .{ .bytes = 0, .eof = false } };
     }
+    const descriptor: c_int = @intCast(native);
+    if (!reading) {
+        return if (builtin.os.tag == .macos)
+            writeDarwin(descriptor, output)
+        else
+            writeWithMaskedSignal(descriptor, output, abi.write);
+    }
+    while (true) {
+        const count = abi.read(descriptor, input.ptr, @min(length, max_transfer));
+        if (count >= 0) {
+            return .{ .value = .{ .bytes = @intCast(count), .eof = count == 0 } };
+        }
+        const code = errno();
+        if (code != 4) return .{ .failure = failure(code) };
+    }
+}
+
+const max_transfer = 0x7ffff000;
+const sigpipe = 13;
+const sig_block = if (builtin.os.tag == .linux) 0 else 1;
+const sig_setmask = if (builtin.os.tag == .linux) 2 else 3;
+
+fn writeOnce(
+    descriptor: c_int,
+    output: []const u8,
+    comptime write: anytype,
+) errors.Outcome(Transfer) {
+    while (true) {
+        const count = write(descriptor, output.ptr, output.len);
+        if (count >= 0) {
+            return .{ .value = .{ .bytes = @intCast(count), .eof = false } };
+        }
+        const code = errno();
+        if (code != 4) return .{ .failure = failure(code) };
+    }
+}
+
+fn writeDarwin(descriptor: c_int, output: []const u8) errors.Outcome(Transfer) {
+    // Darwin can send a pipe's SIGPIPE to the process, not just this worker.
+    const get_nosigpipe = 74;
+    const set_nosigpipe = 73;
+    const previous = abi.fcntl(descriptor, get_nosigpipe);
+    if (previous < 0) return .{ .failure = failure(errno()) };
+    if (previous == 0 and abi.fcntl(descriptor, set_nosigpipe, @as(c_int, 1)) < 0) {
+        return .{ .failure = failure(errno()) };
+    }
+    // Do not leave suppression enabled on descriptors also used by a child.
+    defer if (previous == 0) {
+        _ = abi.fcntl(descriptor, set_nosigpipe, @as(c_int, 0));
+    };
+    return writeOnce(descriptor, output[0..@min(output.len, max_transfer)], abi.write);
+}
+
+fn writeWithMaskedSignal(
+    descriptor: c_int,
+    output: []const u8,
+    comptime write: anytype,
+) errors.Outcome(Transfer) {
     var blocked: [128]u8 align(8) = @splat(0);
     var previous: [128]u8 align(8) = undefined;
     var pending: [128]u8 align(8) = undefined;
-    var already_pending = false;
-    if (!reading) {
-        if (abi.sigemptyset(&blocked) != 0 or abi.sigaddset(&blocked, 13) != 0) {
-            return .{ .failure = failure(errno()) };
-        }
-        const code = abi.pthread_sigmask(
-            if (builtin.os.tag == .linux) 0 else 1,
-            &blocked,
-            &previous,
-        );
-        if (code != 0) {
-            return .{ .failure = failure(code) };
-        }
-        if (abi.sigpending(&pending) != 0) {
-            const diagnostic = failure(errno());
-            _ = abi.pthread_sigmask(if (builtin.os.tag == .linux) 2 else 3, &previous, null);
-            return .{ .failure = diagnostic };
-        }
-        already_pending = abi.sigismember(&pending, 13) == 1;
+    if (abi.sigemptyset(&blocked) != 0 or abi.sigaddset(&blocked, sigpipe) != 0) {
+        return .{ .failure = failure(errno()) };
     }
-    defer if (!reading) {
-        if (!already_pending and abi.sigpending(&pending) == 0 and
-            abi.sigismember(&pending, 13) == 1)
-        {
-            var signal: c_int = 0;
-            _ = abi.sigwait(&blocked, &signal);
+    const mask_error = abi.pthread_sigmask(sig_block, &blocked, &previous);
+    if (mask_error != 0) return .{ .failure = failure(mask_error) };
+    defer _ = abi.pthread_sigmask(sig_setmask, &previous, null);
+    if (abi.sigpending(&pending) != 0) return .{ .failure = failure(errno()) };
+    const already_pending = abi.sigismember(&pending, sigpipe) == 1;
+
+    // Linux can raise SIGPIPE even when a large write reports positive progress.
+    // A PIPE_BUF-sized write is atomic, so any generated signal accompanies EPIPE.
+    const limit = if (builtin.os.tag == .linux) 4096 else max_transfer;
+    const result = writeOnce(descriptor, output[0..@min(output.len, limit)], write);
+    if (result == .failure and result.failure.kind == error.BrokenPipe and !already_pending) {
+        // Both kernels dequeue the writing thread's signal ahead of process-wide signals.
+        // Never block if there is no signal (for example when SIGPIPE is ignored).
+        const no_wait: abi.Timespec = .{ .sec = 0, .nsec = 0 };
+        while (abi.sigtimedwait(&blocked, null, &no_wait) < 0 and errno() == 4) {}
+    }
+    return result;
+}
+
+test "successful Linux pipe write preserves an unrelated pending SIGPIPE" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = @import("std").testing;
+    const Stub = struct {
+        fn write(_: c_int, _: [*]const u8, length: usize) isize {
+            if (abi.pthread_kill(abi.pthread_self(), sigpipe) != 0) @panic("pthread_kill failed");
+            return @intCast(length);
         }
-        _ = abi.pthread_sigmask(if (builtin.os.tag == .linux) 2 else 3, &previous, null);
     };
-    while (true) {
-        const count = if (reading) abi.read(
-            @intCast(native),
-            input.ptr,
-            @min(length, 0x7ffff000),
-        ) else abi.write(@intCast(native), output.ptr, @min(length, 0x7ffff000));
-        if (count >= 0) {
-            return .{ .value = .{ .bytes = @intCast(count), .eof = reading and count == 0 } };
-        }
-        const code = errno();
-        if (code != 4) {
-            return .{ .failure = failure(code) };
-        }
-    }
+    var blocked: [128]u8 align(8) = @splat(0);
+    var previous: [128]u8 align(8) = undefined;
+    try testing.expectEqual(0, abi.sigemptyset(&blocked));
+    try testing.expectEqual(0, abi.sigaddset(&blocked, sigpipe));
+    try testing.expectEqual(0, abi.pthread_sigmask(sig_block, &blocked, &previous));
+    defer _ = abi.pthread_sigmask(sig_setmask, &previous, null);
+
+    const result = writeWithMaskedSignal(-1, "ok", Stub.write);
+    const no_wait: abi.Timespec = .{ .sec = 0, .nsec = 0 };
+    try testing.expectEqual(sigpipe, abi.sigtimedwait(&blocked, null, &no_wait));
+    try testing.expectEqual(@as(usize, 2), (try result.unwrap()).bytes);
 }

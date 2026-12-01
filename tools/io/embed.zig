@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Pack = @import("Pack.zig");
+const output_path = @import("output_path.zig");
 
 const usage =
     \\Usage: mox-io-embed <directory> (-o <image.lzfs> | --module <output-directory>)
@@ -65,24 +66,22 @@ fn run() !void {
         return error.InvalidArguments;
     }
 
-    const cwd = try std.process.getCwdAlloc(allocator);
-    const source_path = try std.fs.path.resolve(allocator, &.{ cwd, input.? });
-    const output_path = try std.fs.path.resolve(allocator, &.{ cwd, output.? });
-    // Avoid including a previous output image in the next build.
-    const relative = try std.fs.path.relative(allocator, source_path, output_path);
-    if (relative.len == 0 or (!std.mem.eql(u8, relative, "..") and !std.mem.startsWith(
-        u8,
-        relative,
-        ".." ++ std.fs.path.sep_str,
-    ) and !std.fs.path.isAbsolute(relative))) {
-        return error.OutputInsideInput;
-    }
-    var directory = try std.fs.cwd().openDir(input.?, .{ .iterate = true, .no_follow = true });
+    const cwd = std.fs.cwd();
+    var directory = try cwd.openDir(input.?, .{ .iterate = true, .no_follow = true });
     defer directory.close();
+    // Avoid including a previous output image in the next build.
+    const destination_path = try output_path.resolve(
+        allocator,
+        cwd,
+        directory,
+        input.?,
+        output.?,
+        if (module) .module else .image,
+    );
     var plan = try Pack.init(std.heap.page_allocator, directory, options);
     defer plan.deinit();
     if (module) {
-        var destination = try std.fs.cwd().makeOpenPath(output.?, .{});
+        var destination = try cwd.makeOpenPath(destination_path, .{});
         defer destination.close();
         try writeImage(plan, directory, destination, "assets.lzfs");
         var source = try destination.atomicFile("root.zig", .{});
@@ -90,7 +89,7 @@ fn run() !void {
         try source.file.writeAll(module_source);
         try source.finish();
     } else {
-        try writeImage(plan, directory, std.fs.cwd(), output.?);
+        try writeImage(plan, directory, cwd, destination_path);
     }
 }
 

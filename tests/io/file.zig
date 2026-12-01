@@ -1,4 +1,4 @@
-//! Public file I/O integration tests against the explicitly selected backend.
+//! Public file I/O integration tests for native backends and the memory filesystem.
 
 const std = @import("std");
 const io = @import("mox_io");
@@ -11,6 +11,11 @@ const loop_options: io.Options = .{
     .events = 4,
     .inbox = 4,
     .executor = .{ .threads = 2 },
+};
+
+const memory_fs_allocator: io.mem.Allocator = .{
+    .context = null,
+    .vtable = &.{ .allocate = allocateMemoryFs, .release = releaseMemoryFs },
 };
 
 test "file positioned transfers preserve payload and offsets after sync" {
@@ -185,6 +190,61 @@ test "file drain close completes an already submitted write" {
     try testing.expectEqualStrings(payload, persisted[offset..]);
 }
 
+test "MemoryFs reserve reuses backing at the logical quota" {
+    const payload = "data";
+    var fs: io.fs.MemoryFs = undefined;
+    try fs.init(memory_fs_allocator, .{ .max_data_bytes = payload.len });
+    defer fs.deinit() catch @panic("MemoryFs deinit failed");
+    const file = try fs.open("reserved.bin", .{ .access = .read_write, .creation = .create_new });
+    defer file.close() catch @panic("MemoryFs close failed");
+    try file.reserve(payload.len);
+    try fs.writeFile("full.bin", payload);
+    const before = try file.stat();
+    try testing.expect(before.allocated_size >= payload.len);
+
+    try file.reserve(payload.len);
+
+    try testing.expectEqualDeep(before, try file.stat());
+    try testing.expectEqual(payload.len, fs.stats().data_bytes);
+}
+
+test "MemoryFs reserve grows backing beyond the logical quota" {
+    const payload = "data";
+    const max_file_size = 256;
+    var fs: io.fs.MemoryFs = undefined;
+    try fs.init(memory_fs_allocator, .{
+        .max_file_size = max_file_size,
+        .max_data_bytes = payload.len,
+    });
+    defer fs.deinit() catch @panic("MemoryFs deinit failed");
+    try fs.writeFile("data.bin", payload);
+    const file = try fs.open("data.bin", .{ .access = .read_write });
+    defer file.close() catch @panic("MemoryFs close failed");
+    try file.seek(1);
+    const before = try file.stat();
+    const requested: usize = @intCast(before.allocated_size + 1);
+
+    try file.reserve(requested);
+
+    const reserved = try file.stat();
+    try testing.expect(reserved.allocated_size >= requested);
+    try testing.expectEqual(before.size, reserved.size);
+    try testing.expectEqual(payload.len, fs.stats().data_bytes);
+    var buffer: [payload.len]u8 = undefined;
+    const suffix_len = try file.read(&buffer);
+    try testing.expectEqualStrings(payload[1..], buffer[0..suffix_len]);
+
+    try testing.expectError(error.FileTooLarge, file.reserve(max_file_size + 1));
+    try testing.expectError(error.QuotaExceeded, file.write("!"));
+    try testing.expectError(error.QuotaExceeded, file.truncate(payload.len + 1));
+    try testing.expectError(error.QuotaExceeded, fs.writeFile("data.bin", payload ++ "!"));
+    try testing.expectError(error.QuotaExceeded, fs.writeFile("new.bin", "!"));
+    try testing.expectError(error.FileNotFound, fs.stat("new.bin"));
+    try testing.expectEqualDeep(reserved, try file.stat());
+    try testing.expectEqual(payload.len, fs.stats().data_bytes);
+    try testing.expectEqualStrings(payload, try fs.readFile("data.bin", &buffer));
+}
+
 fn absolutePath(directory: std.fs.Dir, basename: []const u8) ![]u8 {
     const root = try directory.realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root);
@@ -208,4 +268,25 @@ fn completionWithTag(results: []const io.Completion, tag: usize) !io.Completion 
         }
     }
     return error.MissingCompletion;
+}
+
+fn allocateMemoryFs(
+    _: ?*anyopaque,
+    size: usize,
+    alignment: usize,
+) error{OutOfMemory}!io.mem.Allocation {
+    const bytes = testing.allocator.rawAlloc(
+        size,
+        std.mem.Alignment.fromByteUnits(alignment),
+        @returnAddress(),
+    ) orelse return error.OutOfMemory;
+    return .{ .bytes = bytes[0..size], .requested = size, .alignment = alignment };
+}
+
+fn releaseMemoryFs(_: ?*anyopaque, allocation: io.mem.Allocation) void {
+    testing.allocator.rawFree(
+        allocation.bytes,
+        std.mem.Alignment.fromByteUnits(allocation.alignment),
+        @returnAddress(),
+    );
 }

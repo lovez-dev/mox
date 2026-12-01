@@ -229,7 +229,7 @@ pub fn readFile(self: *const MemoryFs, name: []const u8, output: []u8) Error![]u
     return output[0..node.size];
 }
 
-/// Allocation failure preserves an existing file and removes a newly created entry.
+/// A failed write preserves existing contents and removes a newly created entry.
 pub fn writeFile(self: *MemoryFs, name: []const u8, input: []const u8) Error!void {
     try self.ready();
     const key = try path.canonical(name);
@@ -242,7 +242,7 @@ pub fn writeFile(self: *MemoryFs, name: []const u8, input: []const u8) Error!voi
     if (node.kind == .directory) {
         return error.IsDirectory;
     }
-    try self.ensureData(node, input.len);
+    try self.prepareSize(node, input.len);
     if (input.len != 0) {
         @memcpy(node.data.?.bytes[0..input.len], input);
     }
@@ -397,7 +397,7 @@ pub const File = struct {
         }
         const node = &self.fs.nodes[slot.node];
         const length = @max(node.size, end[0]);
-        try self.fs.ensureData(node, length);
+        try self.fs.prepareSize(node, length);
         if (start > node.size) {
             @memset(node.data.?.bytes[node.size..start], 0);
         }
@@ -431,17 +431,21 @@ pub const File = struct {
         }
         const size: usize = @intCast(length);
         const node = &self.fs.nodes[slot.node];
-        try self.fs.ensureData(node, size);
+        try self.fs.prepareSize(node, size);
         if (size > node.size) {
             @memset(node.data.?.bytes[node.size..size], 0);
         }
         self.fs.setSize(node, size);
     }
 
-    /// Reserve data capacity without changing the file size or cursor.
+    /// Reserve backing capacity without changing the file size or cursor.
+    /// The request is limited by `max_file_size`, not `max_data_bytes`.
     pub fn reserve(self: File, capacity: usize) Error!void {
         const slot = try self.writable();
-        try self.fs.ensureData(&self.fs.nodes[slot.node], capacity);
+        if (capacity > self.fs.options.max_file_size) {
+            return error.FileTooLarge;
+        }
+        try self.fs.ensureCapacity(&self.fs.nodes[slot.node], capacity);
     }
 
     fn get(self: File) Error!*Slot {
@@ -607,20 +611,25 @@ fn releaseSlot(self: *MemoryFs, index: u32) void {
     self.free_slot = index;
 }
 
-fn ensureData(self: *MemoryFs, node: *Node, size: usize) Error!void {
+fn prepareSize(self: *MemoryFs, node: *Node, size: usize) Error!void {
     if (size > self.options.max_file_size) {
         return error.FileTooLarge;
     }
     if (size > node.size and size - node.size > self.options.max_data_bytes - self.data_bytes) {
         return error.QuotaExceeded;
     }
+    try self.ensureCapacity(node, size);
+}
+
+// Callers check the requested size against max_file_size before reserving backing.
+fn ensureCapacity(self: *MemoryFs, node: *Node, minimum: usize) Error!void {
     const capacity = if (node.data) |block| block.bytes.len else 0;
-    if (size <= capacity) {
+    if (minimum <= capacity) {
         return;
     }
     const wanted = @min(
         self.options.max_file_size,
-        @max(size, @max(@as(usize, 64), capacity +| capacity / 2)),
+        @max(minimum, @max(@as(usize, 64), capacity +| capacity / 2)),
     );
     const block = try self.tracking.allocator().allocate(wanted, 1);
     if (node.data) |old| {

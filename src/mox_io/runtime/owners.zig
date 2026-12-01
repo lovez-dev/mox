@@ -380,7 +380,7 @@ pub fn Runtime(comptime LoopType: type) type {
             self.released = true;
             if (start_error == null) {
                 self.state = .running;
-                // Publish fully initialized queues/backends before allowing external producers.
+                // Publish fully initialized queues/backends without undoing a shutdown request.
                 self.gate.open();
             }
             self.condition.broadcast();
@@ -429,7 +429,8 @@ pub fn Runtime(comptime LoopType: type) type {
             try worker.queue.post(task, worker, Worker.wake);
         }
 
-        /// Thread-safe and idempotent. Accepted tasks run before cancellation/drain.
+        /// Thread-safe and idempotent after init. Startup does not clear a shutdown request.
+        /// Accepted tasks run before cancellation/drain.
         pub fn shutdown(self: *Self) void {
             self.gate.seal();
             for (self.workers) |*worker| {

@@ -57,6 +57,17 @@ pub fn build(b: *std.Build) void {
     const run_io_tests = b.addRunArtifact(io_tests);
     run_io_tests.has_side_effects = true;
     test_step.dependOn(&run_io_tests.step);
+    const embed_path_tests = b.addTest(.{
+        .name = "mox-io-embed-path-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/io/output_path.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_embed_path_tests = b.addRunArtifact(embed_path_tests);
+    run_embed_path_tests.has_side_effects = true;
+    test_step.dependOn(&run_embed_path_tests.step);
     // Separate semantic checks avoid linking cross-target test executables.
     check.dependOn(&b.addTest(.{ .name = "check-mox-io-tests", .root_module = io }).step);
     check.dependOn(&b.addTest(.{ .name = "check-mox-tests", .root_module = mox }).step);

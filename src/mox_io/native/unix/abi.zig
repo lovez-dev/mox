@@ -129,7 +129,8 @@ pub extern "c" fn sigaddset(*anyopaque, c_int) c_int;
 pub extern "c" fn sigismember(*const anyopaque, c_int) c_int;
 pub extern "c" fn sigpending(*anyopaque) c_int;
 pub extern "c" fn pthread_sigmask(c_int, *const anyopaque, ?*anyopaque) c_int;
-pub extern "c" fn sigwait(*const anyopaque, *c_int) c_int;
+pub extern "c" fn sigtimedwait(*const anyopaque, ?*anyopaque, *const Timespec) c_int;
+pub extern "c" fn pthread_kill(usize, c_int) c_int;
 pub extern "c" var environ: [*:null]?[*:0]u8;
 pub extern "c" fn _NSGetEnviron() *[*:null]?[*:0]u8;
 

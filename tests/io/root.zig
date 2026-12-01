@@ -19,9 +19,11 @@ comptime {
     _ = @import("lifecycle.zig");
     _ = @import("file.zig");
     _ = @import("coordination.zig");
+    _ = @import("runtime_startup.zig");
     if (builtin.os.tag == .windows) {
         _ = @import("windows_network.zig");
     } else {
         _ = @import("process.zig");
+        _ = @import("pipe.zig");
     }
 }

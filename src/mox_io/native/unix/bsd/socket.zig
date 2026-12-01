@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const t = @import("../../../core/values.zig");
 const c = @import("../../../core/protocol.zig");
 const Error = @import("../../../error.zig").Error;
+const spawn_gate = @import("../../../core/spawn_gate.zig");
 
 const darwin = builtin.os.tag == .macos;
 const family6 = @import("../../socket_address.zig").family6;
@@ -91,14 +92,19 @@ pub fn createSocketResult(
     };
 
     const protocol_number: c_int = if (family == .unix) 0 else if (kind == .udp) 17 else 6;
-    const descriptor = socket(domain, if (kind == .udp) 2 else 1, protocol_number);
-    if (descriptor < 0) {
-        return .{ .failure = nativeFailure(errno()) };
-    }
-    configure(descriptor) catch |err| return closeFailed(
-        descriptor,
-        if (err == error.NativeFailure) nativeFailure(errno()) else .{ .kind = err },
-    );
+    const descriptor = configured: {
+        spawn_gate.lock();
+        defer spawn_gate.unlock();
+        const fd = socket(domain, if (kind == .udp) 2 else 1, protocol_number);
+        if (fd < 0) {
+            return .{ .failure = nativeFailure(errno()) };
+        }
+        configure(fd) catch |err| return closeFailed(
+            fd,
+            if (err == error.NativeFailure) nativeFailure(errno()) else .{ .kind = err },
+        );
+        break :configured fd;
+    };
     if (address) |value| {
         var storage: [128]u8 align(8) = undefined;
         const length = encode(value, &storage) catch |err| return closeFailed(
@@ -184,6 +190,10 @@ pub fn attempt(request: *c.Request, connect_started: bool) struct {
         .vectors = &vector,
         .vector_count = 1,
     };
+    // Keep a new accepted descriptor private until configure sets FD_CLOEXEC.
+    const accepting = request.kind == .accept;
+    if (accepting) spawn_gate.lock();
+    defer if (accepting) spawn_gate.unlock();
     // EINTR retries immediately: no readiness edge is guaranteed for an interruption.
     const result: isize = while (true) {
         const value: isize = switch (request.kind) {

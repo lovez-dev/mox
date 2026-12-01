@@ -89,4 +89,5 @@ test {
     _ = @import("core/inbox.zig");
     _ = @import("core/loop.zig");
     _ = @import("testing.zig");
+    if (@import("builtin").os.tag == .linux) _ = @import("native/unix/pipe.zig");
 }

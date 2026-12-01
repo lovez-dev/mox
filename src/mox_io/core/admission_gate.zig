@@ -4,22 +4,24 @@
 const errors = @import("../error.zig");
 
 const Gate = @This();
-const closed_bit = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+const sealed_bit = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+const pending_bit = sealed_bit >> 1;
+const closed_mask = sealed_bit | pending_bit;
 
 pub const Snapshot = struct { sealed: bool, active: usize };
 
-state: usize = closed_bit,
+state: usize = pending_bit,
 
-/// Owner-only during startup, before any producer can enter this gate.
+/// Admit producers once initialized. A prior seal prevents admission from opening.
 pub fn open(self: *Gate) void {
-    @atomicStore(usize, &self.state, 0, .release);
+    _ = @cmpxchgStrong(usize, &self.state, pending_bit, 0, .release, .monotonic);
 }
 
 /// Pin publication and its wake call; every successful entry requires one leave.
 pub fn enter(self: *Gate) errors.Error!void {
     var state = @atomicLoad(usize, &self.state, .acquire);
     while (true) {
-        if (state & closed_bit != 0) {
+        if (state & closed_mask != 0) {
             return error.Closing;
         }
         if (@cmpxchgWeak(
@@ -41,14 +43,14 @@ pub fn leave(self: *Gate) void {
     _ = @atomicRmw(usize, &self.state, .Sub, 1, .release);
 }
 
-/// Reject new producers while retaining the pins of already admitted producers.
+/// Reject new producers permanently, retaining the pins of already admitted producers.
 pub fn seal(self: *Gate) void {
-    _ = @atomicRmw(usize, &self.state, .Or, closed_bit, .acq_rel);
+    _ = @atomicRmw(usize, &self.state, .Or, sealed_bit, .acq_rel);
 }
 
 pub fn snapshot(self: *const Gate) Snapshot {
     const state = @atomicLoad(usize, &self.state, .acquire);
-    return .{ .sealed = state & closed_bit != 0, .active = state & ~closed_bit };
+    return .{ .sealed = state & closed_mask != 0, .active = state & ~closed_mask };
 }
 
 test "a default gate rejects admission until opened" {
@@ -60,6 +62,17 @@ test "a default gate rejects admission until opened" {
 
     gate.open();
     try testing.expectEqualDeep(Snapshot{ .sealed = false, .active = 0 }, gate.snapshot());
+}
+
+test "a gate sealed before opening stays closed" {
+    const testing = @import("std").testing;
+    var gate: Gate = .{};
+
+    gate.seal();
+    gate.open();
+
+    try testing.expectError(error.Closing, gate.enter());
+    try testing.expectEqualDeep(Snapshot{ .sealed = true, .active = 0 }, gate.snapshot());
 }
 
 test "an open gate counts multiple producer pins until each leaves" {

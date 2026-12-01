@@ -60,6 +60,7 @@ pub const Transfer = struct {
     /// Keep this request, endpoint and buffer stable through complete(), including cancellation.
     /// Running blocking transfers cannot be preempted by Loop cancellation. Arrange
     /// peer EOF or data delivery to unblock the worker before attempting final teardown.
+    /// A successful write can report partial progress; submit the remainder if needed.
     pub fn submit(self: *Transfer, loop: anytype, options: t.SubmitOptions) Error!t.OpId {
         if (self.id != null or self.end.pending != null or self.end.borrowers != 0) {
             return error.Busy;
