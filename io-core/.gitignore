@@ -1,0 +1,11 @@
+.zig-cache/
+zig-cache/
+zig-out/
+.tmp/
+out/
+data/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

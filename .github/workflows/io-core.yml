@@ -1,0 +1,69 @@
+name: Experimental I/O Core
+
+on:
+  push:
+    paths:
+      - "io-core/**"
+      - ".github/workflows/io-core.yml"
+  pull_request:
+    paths:
+      - "io-core/**"
+      - ".github/workflows/io-core.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: io-core-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux / Zig 0.17.1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: io-core
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.17.1"
+
+      - name: Check formatting
+        run: zig fmt --check .
+
+      - name: Run Debug tests on Linux
+        run: zig build test --summary all
+
+      - name: Run ReleaseSafe tests on Linux
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+
+      - name: Build ReleaseSafe library
+        run: zig build -Doptimize=ReleaseSafe --summary all
+
+      - name: Run core microbenchmark smoke tests
+        env:
+          BENCH_ARTIFACT_DIR: ../out/bench/linux-io-core/${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$BENCH_ARTIFACT_DIR"
+          zig version > "$BENCH_ARTIFACT_DIR/environment.txt"
+          uname -a >> "$BENCH_ARTIFACT_DIR/environment.txt"
+          lscpu >> "$BENCH_ARTIFACT_DIR/environment.txt"
+          zig build bench -Doptimize=ReleaseFast --summary all > "$BENCH_ARTIFACT_DIR/releasefast.log" 2>&1
+          zig build bench -Doptimize=ReleaseSafe --summary all > "$BENCH_ARTIFACT_DIR/releasesafe.log" 2>&1
+
+      - name: Upload Linux benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-io-core-bench-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/bench/linux-io-core/${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: warn
+          retention-days: 30
