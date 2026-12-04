@@ -359,6 +359,14 @@ const native = if (is_supported) struct {
         if (code == .SUCCESS) {
             return @intCast(raw);
         }
+        if (comptime builtin.os.tag == .macos) {
+            if (@backingInt(code) == 57) {
+                std.debug.print(
+                    "result errno code={d} tag={s} mapped={s}\n",
+                    .{ @backingInt(code), @tagName(code), @errorName(mapError(code)) },
+                );
+            }
+        }
         return mapError(code);
     }
 
