@@ -359,14 +359,6 @@ const native = if (is_supported) struct {
         if (code == .SUCCESS) {
             return @intCast(raw);
         }
-        if (comptime builtin.os.tag == .macos) {
-            if (@backingInt(code) == 57) {
-                std.debug.print(
-                    "result errno code={d} tag={s} mapped={s}\n",
-                    .{ @backingInt(code), @tagName(code), @errorName(mapError(code)) },
-                );
-            }
-        }
         return mapError(code);
     }
 
@@ -503,11 +495,10 @@ const native = if (is_supported) struct {
         try std.testing.expectError(error.BrokenPipe, send(client, "x"));
         try waitReady(accepted.fd, c.POLL.IN);
         try std.testing.expectEqual(@as(usize, 0), try recv(accepted.fd, &byte));
-        shutdown(accepted.fd, .both) catch |err| {
-            if (comptime builtin.os.tag == .macos) {
-                std.debug.print("shutdown errno={d}\n", .{@backingInt(native.c.errno(@as(i32, -1)))});
-            }
-            return err;
+        shutdown(accepted.fd, .both) catch |err| switch (err) {
+            // Darwin can report ENOTCONN after observing the peer's send-half EOF.
+            error.NotConnected => {},
+            else => return err,
         };
         try shutdown(client, .recv);
     }
@@ -568,6 +559,7 @@ test "BSD errors retain retry and peer failure distinctions" {
     try std.testing.expectEqual(error.BrokenPipe, native.mapError(.PIPE));
     try std.testing.expectEqual(error.ConnectionReset, native.mapError(.CONNRESET));
     try std.testing.expectEqual(error.ConnectionRefused, native.mapError(.CONNREFUSED));
+    try std.testing.expectEqual(error.NotConnected, native.mapError(.NOTCONN));
     try std.testing.expectEqual(error.ResourceLimit, native.mapError(.MFILE));
     try std.testing.expectEqual(error.SystemResources, native.mapError(.NOBUFS));
     try std.testing.expectEqual(error.Unexpected, native.mapError(.IO));
