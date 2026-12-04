@@ -495,7 +495,12 @@ const native = if (is_supported) struct {
         try std.testing.expectError(error.BrokenPipe, send(client, "x"));
         try waitReady(accepted.fd, c.POLL.IN);
         try std.testing.expectEqual(@as(usize, 0), try recv(accepted.fd, &byte));
-        try shutdown(accepted.fd, .both);
+        shutdown(accepted.fd, .both) catch |err| {
+            if (comptime builtin.os.tag == .macos) {
+                std.debug.print("shutdown errno={d}\n", .{@backingInt(native.c.errno(@as(i32, -1)))});
+            }
+            return err;
+        };
         try shutdown(client, .recv);
     }
 } else struct {};
