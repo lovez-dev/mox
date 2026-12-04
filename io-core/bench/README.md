@@ -2,7 +2,7 @@
 
 This directory defines reproducible measurements of Mox and an equivalent Tokio server.
 Performance results apply only to the recorded workload, platform, and configuration.
-No comparative performance result has been established by this document.
+No acceptance-grade comparative performance result has been established by this document.
 
 ## Scope and prerequisites
 
@@ -14,10 +14,21 @@ a separate result series with its own metadata; never silently replace it.
 
 Mox measurements must not download dependencies or contact external services. The Tokio reference
 source and automated comparison runner are supplied under `bench/tokio/` and `bench/compare.py`.
-CI generates and archives the real `Cargo.lock`, fetches dependencies before trials, and builds
+The tested dependency graph is committed in `bench/tokio/Cargo.lock`. CI fetches its pinned
+dependencies before trials and builds
 with `cargo build --release --locked --offline`. Local measurements must likewise prepare
 dependencies before benchmarking; missing cached dependencies mean the comparison is unavailable,
 not that the Mox build should fetch them.
+
+
+### Current automated echo smoke
+
+The Linux CI job runs the supplied Mox and Tokio TCP echo servers with the same validating client.
+Its smoke matrix currently uses 1 and 8 established
+connections, 64-byte and 1-KiB payloads, one paired repetition, and 1-second warmup/measurement
+windows. CI also checks fragmented writes, half-close, exact echoed payloads, and EOF. Every one-
+pair cell is explicitly `inconclusive` under the acceptance criteria below; this job verifies tooling
+and protocol behavior, not performance parity or superiority.
 
 Use loopback (`127.0.0.1`) by default. External hosts are an optional, separately reported
 experiment on a controlled private network. Never mix loopback and physical-network results.
