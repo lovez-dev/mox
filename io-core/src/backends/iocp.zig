@@ -16,19 +16,14 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const windows_abi = @import("windows_abi.zig");
+const native = if (builtin.os.tag == .windows) windows_abi else struct {};
 
 pub const supported = builtin.os.tag == .windows;
 pub const Handle = if (supported) native.HANDLE else usize;
 pub const Overlapped = if (supported) native.OVERLAPPED else opaque {};
 
-pub const Error = error{
-    Unsupported,
-    Closed,
-    InvalidHandle,
-    AccessDenied,
-    SystemResources,
-    Unexpected,
-};
+pub const Error = windows_abi.CompletionPortError || error{Unsupported};
 
 pub const Options = struct {
     /// Maximum active dequeue threads Windows permits for this port. Zero lets
@@ -84,12 +79,7 @@ const WindowsPoller = struct {
     /// Creates one native completion port. No Winsock initialization is necessary
     /// until the transport creates sockets; this layer does not create sockets.
     pub fn init(options: Options) Error!WindowsPoller {
-        const port = native.CreateIoCompletionPort(
-            std.os.windows.INVALID_HANDLE_VALUE,
-            null,
-            0,
-            options.concurrency,
-        ) orelse return lastError();
+        const port = try native.createCompletionPort(options.concurrency);
         return .{ .port = port };
     }
 
@@ -97,7 +87,7 @@ const WindowsPoller = struct {
     /// the port does not release associated handles. Repeated deinit is a no-op.
     pub fn deinit(self: *WindowsPoller) void {
         if (self.port) |port| {
-            std.os.windows.CloseHandle(port);
+            native.closeCompletionPort(port);
             self.port = null;
         }
     }
@@ -107,19 +97,14 @@ const WindowsPoller = struct {
     /// Association neither transfers ownership nor changes completion modes.
     pub fn associate(self: *WindowsPoller, handle: Handle, key: usize) Error!void {
         const port = self.port orelse return error.Closed;
-        if (handle == std.os.windows.INVALID_HANDLE_VALUE) {
-            return error.InvalidHandle;
-        }
-        _ = native.CreateIoCompletionPort(handle, port, key, 0) orelse return lastError();
+        try native.associateCompletionPort(port, handle, key);
     }
 
     /// Thread-safe while the port remains alive. Every successful call queues
     /// one wake packet with the supplied key; wakeups are not coalesced.
     pub fn postWake(self: *const WindowsPoller, key: usize) Error!void {
         const port = self.port orelse return error.Closed;
-        if (native.PostQueuedCompletionStatus(port, 0, key, null) == 0) {
-            return lastError();
-        }
+        try native.postCompletion(port, 0, key, null);
     }
 
     /// Returns the initialized prefix output[0..count]. All remaining elements
@@ -139,23 +124,12 @@ const WindowsPoller = struct {
         }
 
         var entries: [max_batch]native.OVERLAPPED_ENTRY = undefined;
-        var removed: u32 = 0;
-        const capacity: u32 = @intCast(@min(output.len, max_batch));
-        const succeeded = native.GetQueuedCompletionStatusEx(
+        const capacity = @min(output.len, max_batch);
+        const removed = try native.dequeueCompletions(
             port,
-            &entries,
-            capacity,
-            &removed,
+            entries[0..capacity],
             timeoutMilliseconds(timeout_ns),
-            0,
         );
-        if (succeeded == 0) {
-            const code = @backingInt(std.os.windows.GetLastError());
-            if (code == 258) { // WAIT_TIMEOUT
-                return 0;
-            }
-            return mapError(code);
-        }
 
         // Windows guarantees removed <= capacity on success. Read only the
         // initialized prefix; unused native entries intentionally remain unread.
@@ -164,7 +138,7 @@ const WindowsPoller = struct {
                 .key = entry.lpCompletionKey,
                 .overlapped = entry.lpOverlapped,
                 .bytes_transferred = entry.dwNumberOfBytesTransferred,
-                .error_code = completionError(entry.Internal),
+                .error_code = native.completionError(entry.Internal),
             };
         }
         return removed;
@@ -177,83 +151,6 @@ fn timeoutMilliseconds(timeout_ns: ?u64) u32 {
         @intFromBool(nanoseconds % std.time.ns_per_ms != 0);
     return @intCast(@min(milliseconds, 0xfffffffe));
 }
-
-fn lastError() Error {
-    return mapError(@backingInt(std.os.windows.GetLastError()));
-}
-
-fn mapError(code: u32) Error {
-    return switch (code) {
-        5 => error.AccessDenied,
-        6 => error.InvalidHandle,
-        8, 14, 1450, 1816 => error.SystemResources,
-        735 => error.Closed, // ERROR_ABANDONED_WAIT_0
-        else => error.Unexpected,
-    };
-}
-
-fn completionError(status: usize) u32 {
-    const ntstatus: u32 = @truncate(status);
-    if (ntstatus == 0) {
-        return 0;
-    }
-    return native.RtlNtStatusToDosError(@bitCast(ntstatus));
-}
-
-// Keep missing Win32 declarations private and at the platform boundary. This
-// container is empty on other targets, so even its types do not instantiate
-// Windows-only declarations when building an unsupported target.
-const native = if (supported) struct {
-    const HANDLE = std.os.windows.HANDLE;
-    const DWORD = u32;
-    const ULONG_PTR = usize;
-    const BOOL = c_int;
-
-    const OVERLAPPED = extern struct {
-        Internal: ULONG_PTR = 0,
-        InternalHigh: ULONG_PTR = 0,
-        position: extern union {
-            offset: extern struct {
-                Offset: DWORD,
-                OffsetHigh: DWORD,
-            },
-            Pointer: ?*anyopaque,
-        } = .{ .Pointer = null },
-        hEvent: ?HANDLE = null,
-    };
-
-    const OVERLAPPED_ENTRY = extern struct {
-        lpCompletionKey: ULONG_PTR,
-        lpOverlapped: ?*OVERLAPPED,
-        Internal: ULONG_PTR,
-        dwNumberOfBytesTransferred: DWORD,
-    };
-
-    extern "kernel32" fn CreateIoCompletionPort(
-        FileHandle: HANDLE,
-        ExistingCompletionPort: ?HANDLE,
-        CompletionKey: ULONG_PTR,
-        NumberOfConcurrentThreads: DWORD,
-    ) callconv(.winapi) ?HANDLE;
-
-    extern "kernel32" fn GetQueuedCompletionStatusEx(
-        CompletionPort: HANDLE,
-        lpCompletionPortEntries: [*]OVERLAPPED_ENTRY,
-        ulCount: DWORD,
-        ulNumEntriesRemoved: *DWORD,
-        dwMilliseconds: DWORD,
-        fAlertable: BOOL,
-    ) callconv(.winapi) BOOL;
-
-    extern "kernel32" fn PostQueuedCompletionStatus(
-        CompletionPort: HANDLE,
-        dwNumberOfBytesTransferred: DWORD,
-        dwCompletionKey: ULONG_PTR,
-        lpOverlapped: ?*OVERLAPPED,
-    ) callconv(.winapi) BOOL;
-
-    extern "ntdll" fn RtlNtStatusToDosError(Status: i32) callconv(.winapi) u32;
-} else struct {};
 
 test "timeout conversion rounds up without overflow or accidental infinite wait" {
     try std.testing.expectEqual(@as(u32, 0xffffffff), timeoutMilliseconds(null));
@@ -384,7 +281,7 @@ test "deinitialized poller rejects methods and clears poll output" {
     try std.testing.expectError(error.Closed, poller.poll(0, &output));
     try std.testing.expectError(
         error.Closed,
-        poller.associate(std.os.windows.INVALID_HANDLE_VALUE, 1),
+        poller.associate(native.INVALID_HANDLE_VALUE, 1),
     );
     try std.testing.expectEqual(Completion{}, output[0]);
 }
@@ -393,8 +290,8 @@ test "native status conversion reports cancellation as Win32 operation aborted" 
     if (!supported) {
         return error.SkipZigTest;
     }
-    try std.testing.expectEqual(@as(u32, 0), completionError(0));
-    try std.testing.expectEqual(@as(u32, 995), completionError(0xc0000120));
+    try std.testing.expectEqual(@as(u32, 0), native.completionError(0));
+    try std.testing.expectEqual(@as(u32, 995), native.completionError(0xc0000120));
 }
 
 test "invalid native association is rejected without closing port" {
@@ -407,7 +304,7 @@ test "invalid native association is rejected without closing port" {
 
     try std.testing.expectError(
         error.InvalidHandle,
-        poller.associate(std.os.windows.INVALID_HANDLE_VALUE, 1),
+        poller.associate(native.INVALID_HANDLE_VALUE, 1),
     );
     try poller.postWake(9);
     try std.testing.expectEqual(@as(usize, 1), try poller.poll(0, &output));

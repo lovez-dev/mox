@@ -19,25 +19,14 @@
 //! Initialization preallocates user-space event and registration storage. Subsequent
 //! methods do not allocate; the kernel may still allocate when adding filters.
 //! Supported targets require libc. Other targets expose the same unsupported API.
-//! NetBSD returns Unsupported because the bundled POSIX kevent ABI is outdated.
-//! This toolchain has no @cImport support to generate the missing boundary binding.
+//! NetBSD returns Unsupported because the project ABI does not model its kevent layout.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const abi = @import("bsd_abi.zig");
 
-/// NetBSD is excluded because this toolchain lacks a current kevent ABI binding.
-pub const is_supported = switch (builtin.os.tag) {
-    .macos,
-    .ios,
-    .tvos,
-    .watchos,
-    .visionos,
-    .maccatalyst,
-    .driverkit,
-    => @sizeOf(usize) == 8,
-    .freebsd, .openbsd, .dragonfly => true,
-    else => false,
-};
+/// NetBSD remains unsupported until its kevent layout is modeled by the project ABI.
+pub const is_supported = abi.is_kqueue_supported;
 
 pub const Interest = struct {
     readable: bool = false,
@@ -79,9 +68,7 @@ pub const Kqueue = Poller;
 
 // Keep all POSIX-only declarations unevaluated on unsupported targets.
 const platform = if (is_supported) struct {
-    const posix = std.posix;
-    const system = posix.system;
-    const NativeEvent = posix.Kevent;
+    const NativeEvent = abi.Kevent;
     const Filter = @FieldType(NativeEvent, "filter");
     const Flags = @FieldType(NativeEvent, "flags");
 
@@ -89,9 +76,9 @@ const platform = if (is_supported) struct {
         queue_fd: i32,
         changes: []const NativeEvent,
         events: []NativeEvent,
-        timeout: ?*const posix.timespec,
+        timeout: ?*const abi.timespec,
     ) c_int {
-        return system.kevent(
+        return abi.kevent(
             queue_fd,
             changes.ptr,
             @intCast(changes.len),
@@ -102,6 +89,7 @@ const platform = if (is_supported) struct {
     }
 
     fn event(ident: usize, filter: Filter, flags: Flags, token: usize) NativeEvent {
+        // FreeBSD includes extension fields; zero the entire target-specific record.
         var result = std.mem.zeroes(NativeEvent);
         result.ident = ident;
         result.filter = filter;
@@ -114,7 +102,7 @@ const platform = if (is_supported) struct {
         return value.udata;
     }
 
-    fn mapError(code: posix.E) Error {
+    fn mapError(code: abi.E) Error {
         return switch (code) {
             .ACCES, .PERM => error.AccessDenied,
             .BADF => error.InvalidDescriptor,
@@ -126,16 +114,25 @@ const platform = if (is_supported) struct {
         };
     }
 
+    fn closeFd(fd: i32) void {
+        // EINTR still releases the descriptor; never retry a possibly reused fd.
+        switch (abi.errno(abi.close(fd))) {
+            .SUCCESS, .INTR => {},
+            else => if (builtin.mode == .debug) {
+                unreachable;
+            },
+        }
+    }
     fn monotonicNow() Error!i128 {
-        var time: posix.timespec = undefined;
-        if (system.clock_gettime(.MONOTONIC, &time) != 0) {
+        var time: abi.timespec = undefined;
+        if (abi.clockGettime(abi.CLOCK_MONOTONIC, &time) != 0) {
             return error.ClockUnavailable;
         }
         return @as(i128, time.sec) * std.time.ns_per_s + time.nsec;
     }
 
-    fn relativeTimeout(duration_ns: u64) posix.timespec {
-        const max_seconds = std.math.maxInt(@FieldType(posix.timespec, "sec"));
+    fn relativeTimeout(duration_ns: u64) abi.timespec {
+        const max_seconds = std.math.maxInt(@FieldType(abi.timespec, "sec"));
         const seconds = duration_ns / std.time.ns_per_s;
         if (seconds > max_seconds) {
             return .{ .sec = max_seconds, .nsec = std.time.ns_per_s - 1 };
@@ -170,21 +167,21 @@ const NativePoller = struct {
         errdefer registrations.deinit(allocator);
         try registrations.ensureTotalCapacity(allocator, @intCast(capacity));
 
-        const queue_fd = platform.system.kqueue();
+        const queue_fd = abi.kqueue();
         if (queue_fd < 0) {
-            return platform.mapError(platform.posix.errno(queue_fd));
+            return platform.mapError(abi.errno(queue_fd));
         }
-        errdefer std.Io.Threaded.closeFd(queue_fd);
+        errdefer platform.closeFd(queue_fd);
         while (true) {
-            const result = platform.system.fcntl(
+            const result = abi.fcntlArg(
                 queue_fd,
-                platform.posix.F.SETFD,
-                @as(c_int, platform.posix.FD_CLOEXEC),
+                abi.F.SETFD,
+                @as(c_int, abi.FD_CLOEXEC),
             );
             if (result >= 0) {
                 break;
             }
-            const code = platform.posix.errno(result);
+            const code = abi.errno(result);
             if (code != .INTR) {
                 return platform.mapError(code);
             }
@@ -199,8 +196,8 @@ const NativePoller = struct {
         };
         const wake_event = platform.event(
             0,
-            platform.system.EVFILT.USER,
-            platform.system.EV.ADD | platform.system.EV.CLEAR | platform.system.EV.RECEIPT,
+            abi.EVFILT.USER,
+            abi.EV.ADD | abi.EV.CLEAR | abi.EV.RECEIPT,
             0,
         );
         try self.control(&.{wake_event});
@@ -210,7 +207,7 @@ const NativePoller = struct {
     /// Releases registrations and owned storage, never the borrowed descriptors.
     /// No method, including wake(), may overlap this call. Invalidates this value.
     pub fn deinit(self: *NativePoller) void {
-        std.Io.Threaded.closeFd(self.queue_fd);
+        platform.closeFd(self.queue_fd);
         self.registrations.deinit(self.allocator);
         self.allocator.free(self.native_events);
         self.* = undefined;
@@ -276,8 +273,8 @@ const NativePoller = struct {
     /// It does not publish application data; synchronize that queue separately.
     /// EINTR is retried. The immutable queue descriptor remains live until deinit.
     pub fn wake(self: *const NativePoller) Error!void {
-        var change = platform.event(0, platform.system.EVFILT.USER, 0, 0);
-        change.fflags = platform.system.NOTE.TRIGGER;
+        var change = platform.event(0, abi.EVFILT.USER, 0, 0);
+        change.fflags = abi.NOTE.TRIGGER;
         const changes = [_]platform.NativeEvent{change};
         var unused: [0]platform.NativeEvent = .{};
         while (true) {
@@ -285,7 +282,7 @@ const NativePoller = struct {
             if (result >= 0) {
                 return;
             }
-            const code = platform.posix.errno(result);
+            const code = abi.errno(result);
             if (code != .INTR) {
                 return platform.mapError(code);
             }
@@ -314,7 +311,7 @@ const NativePoller = struct {
             null;
 
         while (true) {
-            var timeout: platform.posix.timespec = .{ .sec = 0, .nsec = 0 };
+            var timeout: abi.timespec = .{ .sec = 0, .nsec = 0 };
             if (deadline) |end| {
                 const remaining = end - try platform.monotonicNow();
                 timeout = platform.relativeTimeout(@intCast(@max(0, remaining)));
@@ -335,14 +332,14 @@ const NativePoller = struct {
                     }
                 }
                 for (self.native_events[0..count], output[0..count]) |event, *destination| {
-                    const is_wake = event.filter == platform.system.EVFILT.USER;
-                    const is_error = event.flags & platform.system.EV.ERROR != 0;
-                    const is_eof = event.flags & platform.system.EV.EOF != 0;
+                    const is_wake = event.filter == abi.EVFILT.USER;
+                    const is_error = event.flags & abi.EV.ERROR != 0;
+                    const is_eof = event.flags & abi.EV.EOF != 0;
                     destination.* = .{
                         .token = if (is_wake) 0 else platform.tokenOf(event),
                         .fd = if (is_wake) null else @intCast(event.ident),
-                        .readable = event.filter == platform.system.EVFILT.READ,
-                        .writable = event.filter == platform.system.EVFILT.WRITE,
+                        .readable = event.filter == abi.EVFILT.READ,
+                        .writable = event.filter == abi.EVFILT.WRITE,
                         .eof = is_eof,
                         .wakeup = is_wake,
                         .os_error = if (is_error and event.data != 0)
@@ -356,7 +353,7 @@ const NativePoller = struct {
                 }
                 return count;
             }
-            const code = platform.posix.errno(result);
+            const code = abi.errno(result);
             if (code != .INTR) {
                 return platform.mapError(code);
             }
@@ -378,19 +375,19 @@ const NativePoller = struct {
     }
 
     fn setFilters(self: *NativePoller, fd: i32, token: usize, interest: Interest) Error!void {
-        const flags: platform.Flags = platform.system.EV.ADD | platform.system.EV.CLEAR;
-        const receipt = platform.system.EV.RECEIPT;
+        const flags: platform.Flags = abi.EV.ADD | abi.EV.CLEAR;
+        const receipt = abi.EV.RECEIPT;
         const changes = [_]platform.NativeEvent{
             platform.event(
                 @intCast(fd),
-                platform.system.EVFILT.READ,
-                receipt | (if (interest.readable) flags else platform.system.EV.DELETE),
+                abi.EVFILT.READ,
+                receipt | (if (interest.readable) flags else abi.EV.DELETE),
                 token,
             ),
             platform.event(
                 @intCast(fd),
-                platform.system.EVFILT.WRITE,
-                receipt | (if (interest.writable) flags else platform.system.EV.DELETE),
+                abi.EVFILT.WRITE,
+                receipt | (if (interest.writable) flags else abi.EV.DELETE),
                 token,
             ),
         };
@@ -402,7 +399,7 @@ const NativePoller = struct {
     // Replaying ADD/DELETE after EINTR is idempotent; absent DELETE is success.
     fn control(self: *NativePoller, changes: []const platform.NativeEvent) Error!void {
         var receipts: [2]platform.NativeEvent = undefined;
-        const timeout: platform.posix.timespec = .{ .sec = 0, .nsec = 0 };
+        const timeout: abi.timespec = .{ .sec = 0, .nsec = 0 };
         while (true) {
             const result = platform.call(
                 self.queue_fd,
@@ -411,7 +408,7 @@ const NativePoller = struct {
                 &timeout,
             );
             if (result < 0) {
-                const code = platform.posix.errno(result);
+                const code = abi.errno(result);
                 if (code == .INTR) {
                     continue;
                 }
@@ -421,16 +418,16 @@ const NativePoller = struct {
                 return error.Unexpected;
             }
             for (receipts[0..changes.len], changes) |receipt, change| {
-                if (receipt.flags & platform.system.EV.ERROR == 0) {
+                if (receipt.flags & abi.EV.ERROR == 0) {
                     return error.Unexpected;
                 }
                 if (receipt.data == 0) {
                     continue;
                 }
-                const code = std.enums.fromInt(platform.posix.E, receipt.data) orelse {
+                const code = std.enums.fromInt(abi.E, receipt.data) orelse {
                     return error.Unexpected;
                 };
-                const is_delete = change.flags & platform.system.EV.DELETE != 0;
+                const is_delete = change.flags & abi.EV.DELETE != 0;
                 if (is_delete and (code == .NOENT or code == .BADF)) {
                     continue;
                 }
@@ -514,9 +511,9 @@ test "registration validates capacity duplicates and missing descriptors" {
     var poller = try Poller.init(std.testing.allocator, 1);
     defer poller.deinit();
     var fds: [2]i32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), platform.system.pipe(&fds));
-    defer std.Io.Threaded.closeFd(fds[0]);
-    defer std.Io.Threaded.closeFd(fds[1]);
+    try std.testing.expectEqual(@as(c_int, 0), abi.pipe(&fds));
+    defer platform.closeFd(fds[0]);
+    defer platform.closeFd(fds[1]);
 
     try std.testing.expectError(error.InvalidDescriptor, poller.register(-1, 0, .{}));
     try std.testing.expectError(error.NotRegistered, poller.modify(fds[0], 0, .{}));
@@ -534,35 +531,34 @@ test "EV_CLEAR read drains and interest changes preserve tokens" {
     var poller = try Poller.init(std.testing.allocator, 1);
     defer poller.deinit();
     var fds: [2]i32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), platform.system.pipe(&fds));
-    defer std.Io.Threaded.closeFd(fds[0]);
-    defer std.Io.Threaded.closeFd(fds[1]);
-    const open_flags = platform.system.fcntl(fds[0], platform.posix.F.GETFL);
+    try std.testing.expectEqual(@as(c_int, 0), abi.pipe(&fds));
+    defer platform.closeFd(fds[0]);
+    defer platform.closeFd(fds[1]);
+    const open_flags = abi.fcntl(fds[0], abi.F.GETFL);
     try std.testing.expect(open_flags >= 0);
-    var nonblocking: platform.posix.O = @bitCast(@as(u32, @intCast(open_flags)));
-    nonblocking.NONBLOCK = true;
-    try std.testing.expectEqual(@as(c_int, 0), platform.system.fcntl(
+    // O_NONBLOCK is bit 2 on every supported Darwin/BSD target.
+    try std.testing.expectEqual(@as(c_int, 0), abi.fcntlArg(
         fds[0],
-        platform.posix.F.SETFL,
-        @as(c_int, @bitCast(nonblocking)),
+        abi.F.SETFL,
+        open_flags | 0x0004,
     ));
     try poller.register(fds[0], std.math.maxInt(usize), .{ .readable = true });
     defer poller.unregister(fds[0]) catch unreachable;
     var output: [1]Event = undefined;
     var bytes: [2]u8 = undefined;
 
-    try std.testing.expectEqual(@as(isize, 2), platform.system.write(fds[1], "ab", 2));
+    try std.testing.expectEqual(@as(isize, 2), abi.write(fds[1], "ab", 2));
     try std.testing.expectEqual(@as(usize, 1), try poller.poll(std.time.ns_per_s, &output));
     try std.testing.expect(output[0].readable);
     try std.testing.expectEqual(std.math.maxInt(usize), output[0].token);
-    try std.testing.expectEqual(@as(isize, 2), platform.system.read(fds[0], &bytes, bytes.len));
+    try std.testing.expectEqual(@as(isize, 2), abi.read(fds[0], &bytes, bytes.len));
     try std.testing.expectEqualStrings("ab", &bytes);
-    try std.testing.expectEqual(@as(isize, -1), platform.system.read(fds[0], &bytes, bytes.len));
-    try std.testing.expectEqual(platform.posix.E.AGAIN, platform.posix.errno(-1));
+    try std.testing.expectEqual(@as(isize, -1), abi.read(fds[0], &bytes, bytes.len));
+    try std.testing.expectEqual(abi.E.AGAIN, abi.errno(-1));
     try std.testing.expectEqual(@as(usize, 0), try poller.poll(0, &output));
 
     try poller.modify(fds[0], 22, .{});
-    try std.testing.expectEqual(@as(isize, 1), platform.system.write(fds[1], "z", 1));
+    try std.testing.expectEqual(@as(isize, 1), abi.write(fds[1], "z", 1));
     try std.testing.expectEqual(@as(usize, 0), try poller.poll(0, &output));
     try poller.modify(fds[0], 33, .{ .readable = true });
     try std.testing.expectEqual(@as(usize, 1), try poller.poll(std.time.ns_per_s, &output));
@@ -577,9 +573,9 @@ test "write readiness can be deleted without consuming queued wake" {
     var poller = try Poller.init(std.testing.allocator, 1);
     defer poller.deinit();
     var fds: [2]i32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), platform.system.pipe(&fds));
-    defer std.Io.Threaded.closeFd(fds[0]);
-    defer std.Io.Threaded.closeFd(fds[1]);
+    try std.testing.expectEqual(@as(c_int, 0), abi.pipe(&fds));
+    defer platform.closeFd(fds[0]);
+    defer platform.closeFd(fds[1]);
     try poller.register(fds[1], 7, .{ .writable = true });
     var output: [1]Event = undefined;
 
@@ -618,14 +614,14 @@ test "bounded output retains pending kernel events" {
     var poller = try Poller.init(std.testing.allocator, 1);
     defer poller.deinit();
     var fds: [2]i32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), platform.system.pipe(&fds));
-    defer std.Io.Threaded.closeFd(fds[0]);
-    defer std.Io.Threaded.closeFd(fds[1]);
+    try std.testing.expectEqual(@as(c_int, 0), abi.pipe(&fds));
+    defer platform.closeFd(fds[0]);
+    defer platform.closeFd(fds[1]);
     try poller.register(fds[0], 8, .{ .readable = true });
     defer poller.unregister(fds[0]) catch unreachable;
     var output: [1]Event = undefined;
 
-    try std.testing.expectEqual(@as(isize, 1), platform.system.write(fds[1], "a", 1));
+    try std.testing.expectEqual(@as(isize, 1), abi.write(fds[1], "a", 1));
     try poller.wake();
     try std.testing.expectEqual(@as(usize, 1), try poller.poll(0, &output));
     const first_is_wake = output[0].wakeup;
@@ -641,13 +637,13 @@ test "EOF readiness preserves bytes written before the peer closes" {
     var poller = try Poller.init(std.testing.allocator, 1);
     defer poller.deinit();
     var fds: [2]i32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), platform.system.pipe(&fds));
-    defer std.Io.Threaded.closeFd(fds[0]);
+    try std.testing.expectEqual(@as(c_int, 0), abi.pipe(&fds));
+    defer platform.closeFd(fds[0]);
     try poller.register(fds[0], 9, .{ .readable = true });
     defer poller.unregister(fds[0]) catch unreachable;
     // Closing here is the condition under test; never defer a second close.
-    const written = platform.system.write(fds[1], "x", 1);
-    std.Io.Threaded.closeFd(fds[1]);
+    const written = abi.write(fds[1], "x", 1);
+    platform.closeFd(fds[1]);
     var output: [1]Event = undefined;
     var bytes: [1]u8 = undefined;
 
@@ -655,9 +651,9 @@ test "EOF readiness preserves bytes written before the peer closes" {
     try std.testing.expectEqual(@as(usize, 1), try poller.poll(std.time.ns_per_s, &output));
     try std.testing.expect(output[0].readable);
     try std.testing.expect(output[0].eof);
-    try std.testing.expectEqual(@as(isize, 1), platform.system.read(fds[0], &bytes, 1));
+    try std.testing.expectEqual(@as(isize, 1), abi.read(fds[0], &bytes, 1));
     try std.testing.expectEqual(@as(u8, 'x'), bytes[0]);
-    try std.testing.expectEqual(@as(isize, 0), platform.system.read(fds[0], &bytes, 1));
+    try std.testing.expectEqual(@as(isize, 0), abi.read(fds[0], &bytes, 1));
 }
 
 test "failed registration does not consume capacity or poison the poller" {

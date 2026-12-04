@@ -20,7 +20,7 @@ pub const EpollPoller = epoll.Poller;
 pub const IocpPoller = iocp.Poller;
 pub const KqueuePoller = kqueue.Poller;
 
-/// Bounded single-owner TCP readiness loop (currently Linux only).
+/// Bounded single-owner native TCP completion loop (Linux epoll and Windows IOCP).
 pub const NativeLoop = native.Loop;
 
 /// Fixed-capacity reusable byte storage for I/O operations.

@@ -19,7 +19,7 @@
 //!
 //! Initialization allocates a fixed event batch; all subsequent methods allocate no
 //! user-space memory. Capacity limits a poll batch, not the kernel registration count.
-//! The kernel may allocate when registering descriptors. No libc dependency is needed.
+//! The kernel may allocate when registering descriptors. OS calls use linux_abi.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -103,10 +103,10 @@ pub const Unsupported = struct {
 // The whole native type is conditional, including its imports and field types.
 const NativePoller = if (is_supported) struct {
     const Self = @This();
-    const linux = std.os.linux;
+    const abi = @import("linux_abi.zig");
 
     allocator: std.mem.Allocator,
-    events: []linux.epoll_event,
+    events: abi.PollBatch,
     epoll_fd: i32,
     wake_fd: i32,
 
@@ -115,19 +115,15 @@ const NativePoller = if (is_supported) struct {
         if (capacity == 0 or capacity > std.math.maxInt(i32)) {
             return error.InvalidCapacity;
         }
-        const events = try allocator.alloc(linux.epoll_event, capacity);
-        errdefer allocator.free(events);
+        var events = try abi.PollBatch.init(allocator, capacity);
+        errdefer events.deinit(allocator);
 
         const epoll_fd = try createEpoll();
         errdefer closeOwned(epoll_fd);
         const wake_fd = try createEventFd();
         errdefer closeOwned(wake_fd);
 
-        var wake_event: linux.epoll_event = .{
-            .events = linux.EPOLL.IN | linux.EPOLL.ET,
-            .data = .{ .u64 = wake_token },
-        };
-        try control(epoll_fd, linux.EPOLL.CTL_ADD, wake_fd, &wake_event);
+        try control(epoll_fd, .add, wake_fd, wake_token, .{ .readable = true });
 
         return .{
             .allocator = allocator,
@@ -144,8 +140,7 @@ const NativePoller = if (is_supported) struct {
         }
         closeOwned(self.epoll_fd);
         closeOwned(self.wake_fd);
-        self.allocator.free(self.events);
-        self.events = &.{};
+        self.events.deinit(self.allocator);
         self.epoll_fd = -1;
         self.wake_fd = -1;
     }
@@ -153,45 +148,40 @@ const NativePoller = if (is_supported) struct {
     /// Borrows fd until unregister or deinit. fd must already be nonblocking.
     /// ERR/HUP/RDHUP are observed in addition to the requested directions.
     pub fn register(self: *Self, fd: i32, token: u64, interest: Interest) Error!void {
-        try self.update(linux.EPOLL.CTL_ADD, fd, token, interest);
+        try self.update(.add, fd, token, interest);
     }
 
     /// Replaces token and interests atomically in the kernel; no one-shot rearming.
     pub fn modify(self: *Self, fd: i32, token: u64, interest: Interest) Error!void {
-        try self.update(linux.EPOLL.CTL_MOD, fd, token, interest);
+        try self.update(.modify, fd, token, interest);
     }
 
     /// Missing registrations return NotRegistered. Returned events remain valid.
     pub fn unregister(self: *Self, fd: i32) Error!void {
         try self.validateFd(fd);
-        try control(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null);
+        try control(self.epoll_fd, .delete, fd, 0, .{});
     }
 
     /// Thread-safe while the instance remains alive. Queue commands before waking.
     /// eventfd counts coalesce; saturation is already readable and counts as success.
-    /// This syscall alone does not synchronize access to an application command queue.
+    /// This wake call alone does not synchronize access to an application command queue.
     pub fn wake(self: *const Self) Error!void {
         if (self.epoll_fd == -1) {
             return error.Closed;
         }
         const increment: u64 = 1;
         while (true) {
-            const result = linux.write(
-                self.wake_fd,
-                std.mem.asBytes(&increment).ptr,
-                @sizeOf(u64),
-            );
-            switch (linux.errno(result)) {
-                .SUCCESS => {
-                    if (result != @sizeOf(u64)) {
-                        return error.Unexpected;
-                    }
-                    return;
-                },
-                .INTR => continue,
-                .AGAIN => return,
-                else => |code| return mapError(code),
+            const result = abi.writeFd(self.wake_fd, std.mem.asBytes(&increment)) catch |err| {
+                switch (err) {
+                    error.Interrupted => continue,
+                    error.WouldBlock => return,
+                    else => return mapError(err),
+                }
+            };
+            if (result != @sizeOf(u64)) {
+                return error.Unexpected;
             }
+            return;
         }
     }
 
@@ -210,7 +200,7 @@ const NativePoller = if (is_supported) struct {
         if (output.len == 0) {
             return error.EmptyOutput;
         }
-        const limit: u32 = @intCast(@min(self.events.len, output.len));
+        const limit = @min(self.events.capacity(), output.len);
         const deadline: ?u128 = if (timeout_ns) |duration|
             if (duration == 0) null else try monotonicNs() + duration
         else
@@ -223,19 +213,17 @@ const NativePoller = if (is_supported) struct {
                 0
             else
                 -1;
-            const result = linux.epoll_wait(self.epoll_fd, self.events.ptr, limit, timeout_ms);
-            switch (linux.errno(result)) {
-                .SUCCESS => {},
-                .INTR => {
+            const result = self.events.wait(self.epoll_fd, limit, timeout_ms) catch |err| {
+                if (err == error.Interrupted) {
                     if (deadline) |end| {
                         if (try monotonicNs() >= end) {
                             return output[0..0];
                         }
                     }
                     continue;
-                },
-                else => |code| return mapError(code),
-            }
+                }
+                return mapError(err);
+            };
             // A clamped wait may finish before a very distant deadline.
             if (result == 0) {
                 if (deadline) |end| {
@@ -246,17 +234,17 @@ const NativePoller = if (is_supported) struct {
                 return output[0..0];
             }
 
-            for (self.events[0..result], output[0..result]) |native, *event| {
-                const flags = native.events;
+            for (output[0..result], 0..) |*event, index| {
+                const native = self.events.event(index);
                 event.* = .{
-                    .token = native.data.u64,
-                    .readable = flags & linux.EPOLL.IN != 0,
-                    .writable = flags & linux.EPOLL.OUT != 0,
-                    .priority = flags & linux.EPOLL.PRI != 0,
-                    .failed = flags & linux.EPOLL.ERR != 0,
-                    .hangup = flags & linux.EPOLL.HUP != 0,
-                    .read_closed = flags & linux.EPOLL.RDHUP != 0,
-                    .wakeup = native.data.u64 == wake_token,
+                    .token = native.token,
+                    .readable = native.readable,
+                    .writable = native.writable,
+                    .priority = native.priority,
+                    .failed = native.failed,
+                    .hangup = native.hangup,
+                    .read_closed = native.read_closed,
+                    .wakeup = native.token == wake_token,
                 };
                 if (event.wakeup) {
                     try self.consumeWake();
@@ -275,7 +263,7 @@ const NativePoller = if (is_supported) struct {
         }
     }
 
-    fn update(self: *Self, op: u32, fd: i32, token: u64, interest: Interest) Error!void {
+    fn update(self: *Self, op: abi.Control, fd: i32, token: u64, interest: Interest) Error!void {
         try self.validateFd(fd);
         if (token == wake_token) {
             return error.ReservedToken;
@@ -283,97 +271,81 @@ const NativePoller = if (is_supported) struct {
         if (!interest.readable and !interest.writable and !interest.priority) {
             return error.InvalidInterest;
         }
-        var event_flags: u32 = linux.EPOLL.RDHUP;
-        if (interest.edge_triggered) {
-            event_flags |= linux.EPOLL.ET;
-        }
-        var event: linux.epoll_event = .{
-            .events = event_flags,
-            .data = .{ .u64 = token },
-        };
-        if (interest.readable) {
-            event.events |= linux.EPOLL.IN;
-        }
-        if (interest.writable) {
-            event.events |= linux.EPOLL.OUT;
-        }
-        if (interest.priority) {
-            event.events |= linux.EPOLL.PRI;
-        }
-        try control(self.epoll_fd, op, fd, &event);
+        try control(self.epoll_fd, op, fd, token, interest);
     }
 
     fn consumeWake(self: *Self) Error!void {
         var count: u64 = undefined;
         while (true) {
-            const result = linux.read(self.wake_fd, std.mem.asBytes(&count).ptr, @sizeOf(u64));
-            switch (linux.errno(result)) {
-                .SUCCESS => {
-                    if (result != @sizeOf(u64)) {
-                        return error.Unexpected;
-                    }
-                    // A single non-semaphore read clears the entire accumulated count.
-                    // Do not loop on concurrent producers and starve other descriptors.
-                    return;
-                },
-                .INTR => continue,
-                .AGAIN => return,
-                else => |code| return mapError(code),
+            const result = abi.readFd(self.wake_fd, std.mem.asBytes(&count)) catch |err| {
+                switch (err) {
+                    error.Interrupted => continue,
+                    error.WouldBlock => return,
+                    else => return mapError(err),
+                }
+            };
+            if (result != @sizeOf(u64)) {
+                return error.Unexpected;
             }
+            // One non-semaphore read clears the count. Concurrent producers must not
+            // keep this loop busy and starve other descriptors.
+            return;
         }
     }
 
     fn createEpoll() Error!i32 {
         while (true) {
-            const result = linux.epoll_create1(linux.EPOLL.CLOEXEC);
-            switch (linux.errno(result)) {
-                .SUCCESS => return @intCast(result),
-                .INTR => continue,
-                else => |code| return mapError(code),
-            }
+            return abi.createEpoll() catch |err| {
+                if (err == error.Interrupted) {
+                    continue;
+                }
+                return mapError(err);
+            };
         }
     }
 
     fn createEventFd() Error!i32 {
         while (true) {
-            const result = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-            switch (linux.errno(result)) {
-                .SUCCESS => return @intCast(result),
-                .INTR => continue,
-                else => |code| return mapError(code),
-            }
+            return abi.createEventFd() catch |err| {
+                if (err == error.Interrupted) {
+                    continue;
+                }
+                return mapError(err);
+            };
         }
     }
 
-    fn control(epoll_fd: i32, op: u32, fd: i32, event: ?*linux.epoll_event) Error!void {
+    fn control(epoll_fd: i32, op: abi.Control, fd: i32, token: u64, interest: Interest) Error!void {
         while (true) {
-            const result = linux.epoll_ctl(epoll_fd, op, fd, event);
-            switch (linux.errno(result)) {
-                .SUCCESS => return,
-                .INTR => continue,
-                else => |code| return mapError(code),
-            }
+            abi.controlEpoll(epoll_fd, op, fd, token, .{
+                .readable = interest.readable,
+                .writable = interest.writable,
+                .priority = interest.priority,
+                .edge_triggered = interest.edge_triggered,
+            }) catch |err| {
+                if (err == error.Interrupted) {
+                    continue;
+                }
+                return mapError(err);
+            };
+            return;
         }
     }
 
     fn closeOwned(fd: i32) void {
         // Linux releases the descriptor even on EINTR; retry could close a reused fd.
-        _ = linux.close(fd);
+        abi.closeDiscard(fd);
     }
 
     fn monotonicNs() Error!u128 {
-        var time: linux.timespec = undefined;
         while (true) {
-            switch (linux.errno(linux.clock_gettime(.MONOTONIC, &time))) {
-                .SUCCESS => break,
-                .INTR => continue,
-                else => return error.ClockUnavailable,
-            }
+            return abi.monotonicNs() catch |err| {
+                if (err == error.Interrupted) {
+                    continue;
+                }
+                return error.ClockUnavailable;
+            };
         }
-        if (time.sec < 0 or time.nsec < 0 or time.nsec >= std.time.ns_per_s) {
-            return error.ClockUnavailable;
-        }
-        return @as(u128, @intCast(time.sec)) * std.time.ns_per_s + @as(u128, @intCast(time.nsec));
     }
 
     fn remainingMillis(deadline_ns: u128, now_ns: u128) i32 {
@@ -382,17 +354,11 @@ const NativePoller = if (is_supported) struct {
         return @intCast(@min(milliseconds, std.math.maxInt(i32)));
     }
 
-    fn mapError(code: linux.E) Error {
-        return switch (code) {
-            .BADF => error.InvalidDescriptor,
-            .EXIST => error.AlreadyRegistered,
-            .NOENT => error.NotRegistered,
-            .INVAL => error.InvalidArgument,
-            .PERM, .ACCES => error.AccessDenied,
-            .MFILE, .NFILE => error.ResourceLimit,
-            .NOMEM, .NOSPC => error.SystemResources,
-            .NOSYS => error.Unsupported,
-            else => error.Unexpected,
+    fn mapError(err: abi.PollError) Error {
+        // EINTR is retried at each call site; EAGAIN is success only for wake I/O.
+        return switch (err) {
+            error.Interrupted, error.WouldBlock => error.Unexpected,
+            else => |other| other,
         };
     }
 } else Unsupported;
@@ -536,12 +502,10 @@ test "Linux edge readiness returns after drain and a new write" {
     if (comptime !is_supported) {
         return error.SkipZigTest;
     }
-    const linux = std.os.linux;
+    const abi = @import("linux_abi.zig");
     var poller = try Poller.init(std.testing.allocator, 2);
     defer poller.deinit();
-    var descriptors: [2]i32 = undefined;
-    const pipe_result = linux.pipe2(&descriptors, .{ .NONBLOCK = true, .CLOEXEC = true });
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(pipe_result));
+    const descriptors = try abi.createPipe();
     defer NativePoller.closeOwned(descriptors[0]);
     defer NativePoller.closeOwned(descriptors[1]);
     try poller.register(descriptors[0], 37, .{ .readable = true });
@@ -549,16 +513,16 @@ test "Linux edge readiness returns after drain and a new write" {
     const bytes = "ab";
     var input: [2]u8 = undefined;
 
-    try std.testing.expectEqual(@as(usize, 2), linux.write(descriptors[1], bytes.ptr, bytes.len));
+    try std.testing.expectEqual(@as(usize, 2), try abi.writeFd(descriptors[1], bytes));
     const first = try poller.poll(1_000_000_000, &output);
     try std.testing.expectEqual(@as(usize, 1), first.len);
     try std.testing.expectEqual(@as(u64, 37), first[0].token);
     try std.testing.expect(first[0].readable);
     try std.testing.expectEqual(@as(usize, 0), (try poller.poll(0, &output)).len);
-    try std.testing.expectEqual(@as(usize, 2), linux.read(descriptors[0], &input, input.len));
-    try std.testing.expectEqual(linux.E.AGAIN, linux.errno(linux.read(descriptors[0], &input, 2)));
+    try std.testing.expectEqual(@as(usize, 2), try abi.readFd(descriptors[0], &input));
+    try std.testing.expectError(error.WouldBlock, abi.readFd(descriptors[0], &input));
 
-    try std.testing.expectEqual(@as(usize, 2), linux.write(descriptors[1], bytes.ptr, bytes.len));
+    try std.testing.expectEqual(@as(usize, 2), try abi.writeFd(descriptors[1], bytes));
     const second = try poller.poll(1_000_000_000, &output);
     try std.testing.expectEqual(@as(usize, 1), second.len);
     try std.testing.expect(second[0].readable);
@@ -569,16 +533,14 @@ test "Linux hangup is returned even with buffered readable bytes" {
     if (comptime !is_supported) {
         return error.SkipZigTest;
     }
-    const linux = std.os.linux;
+    const abi = @import("linux_abi.zig");
     var poller = try Poller.init(std.testing.allocator, 1);
     defer poller.deinit();
-    var descriptors: [2]i32 = undefined;
-    const pipe_result = linux.pipe2(&descriptors, .{ .NONBLOCK = true, .CLOEXEC = true });
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(pipe_result));
+    const descriptors = try abi.createPipe();
     defer NativePoller.closeOwned(descriptors[0]);
     try poller.register(descriptors[0], 42, .{ .readable = true });
     const byte = "x";
-    const write_result = linux.write(descriptors[1], byte.ptr, byte.len);
+    const write_result = try abi.writeFd(descriptors[1], byte);
     NativePoller.closeOwned(descriptors[1]);
     try std.testing.expectEqual(@as(usize, 1), write_result);
     var output: [1]Event = undefined;
@@ -588,8 +550,8 @@ test "Linux hangup is returned even with buffered readable bytes" {
     try std.testing.expect(events[0].readable);
     try std.testing.expect(events[0].hangup);
     var buffer: [1]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 1), linux.read(descriptors[0], &buffer, 1));
+    try std.testing.expectEqual(@as(usize, 1), try abi.readFd(descriptors[0], &buffer));
     try std.testing.expectEqual(@as(u8, 'x'), buffer[0]);
-    try std.testing.expectEqual(@as(usize, 0), linux.read(descriptors[0], &buffer, 1));
+    try std.testing.expectEqual(@as(usize, 0), try abi.readFd(descriptors[0], &buffer));
     try poller.unregister(descriptors[0]);
 }

@@ -67,3 +67,143 @@ jobs:
           path: out/bench/linux-io-core/${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: warn
           retention-days: 30
+
+  portable:
+    name: Core / ${{ matrix.os }} / Zig 0.17.1
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-2022]
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: io-core
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.17.1"
+
+      - name: Check formatting
+        run: zig fmt --check .
+
+      - name: Run Debug tests
+        run: zig build test --summary all
+
+      - name: Run ReleaseSafe tests
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+
+      - name: Build ReleaseSafe library
+        run: zig build -Doptimize=ReleaseSafe --summary all
+
+
+      - name: Build native Windows echo smoke server
+        if: matrix.os == 'windows-2022'
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          zig build-exe -O ReleaseFast --dep mox -Mroot=bench/echo.zig -Mmox=src/root.zig -femit-bin=out/mox-echo.exe
+
+      - name: Verify Windows echo fragmentation and half-close
+        if: matrix.os == 'windows-2022'
+        run: python bench/echo_smoke.py out/mox-echo.exe
+
+  linux-sanitizers:
+    name: Linux / ThreadSanitizer and Valgrind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: io-core
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.17.1"
+
+      - name: Run bounded queue and identity tests under ThreadSanitizer
+        run: |
+          zig test src/bounded_queue.zig -O safe -fllvm -lc -fsanitize-thread
+          zig test src/instance_id.zig -O safe -fllvm -lc -fsanitize-thread
+
+      - name: Build the complete root test executable
+        run: |
+          mkdir -p out/sanitizers
+          zig test src/root.zig -O safe --test-no-exec -femit-bin=out/sanitizers/root-tests
+
+      - name: Run root tests under Valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes valgrind
+          valgrind --error-exitcode=99 --leak-check=full --show-leak-kinds=definite,indirect ./out/sanitizers/root-tests
+
+
+  linux-tcp-smoke:
+    name: Linux / TCP echo correctness and benchmark smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: io-core
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.17.1"
+
+      - name: Install Rust 1.84.1
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.84.1
+          cache: true
+
+      - name: Validate benchmark runner
+        run: |
+          python3 -m py_compile bench/compare.py
+          python3 bench/compare.py --self-test
+
+      - name: Generate and prepare the pinned Tokio lockfile
+        run: |
+          cargo generate-lockfile --manifest-path bench/tokio/Cargo.toml
+          cargo fetch --manifest-path bench/tokio/Cargo.toml --locked
+          cargo build --manifest-path bench/tokio/Cargo.toml --release --locked --offline --bins
+
+      - name: Build the native echo server
+        run: |
+          mkdir -p out
+          zig build-exe -O ReleaseFast --dep mox -Mroot=bench/echo.zig -Mmox=src/root.zig -femit-bin=out/mox-echo
+
+      - name: Run verified short paired smoke workloads
+        env:
+          BENCH_OUTPUT: ../out/bench/tcp-echo-smoke/${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          python3 bench/compare.py \
+            --mox out/mox-echo \
+            --tokio bench/tokio/target/release/tokio-echo \
+            --client bench/tokio/target/release/echo-load \
+            --output "$BENCH_OUTPUT" \
+            --connections 1,8 \
+            --payloads 64,1024 \
+            --repetitions 1 \
+            --warmup 1 \
+            --duration 1
+
+      - name: Upload TCP smoke records and generated lockfile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-tcp-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            io-core/bench/tokio/Cargo.lock
+            out/bench/tcp-echo-smoke/${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: warn
+          retention-days: 30

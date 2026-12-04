@@ -12,12 +12,12 @@ than a claim about the latest release. The reference build must use an exact
 Use Rust 1.84.1 for this baseline and Zig 0.17.1 for Mox. A different baseline requires
 a separate result series with its own metadata; never silently replace it.
 
-Mox measurements must not download dependencies or contact external services. A Tokio
-comparison requires a separately prepared reference executable and its complete source,
-lockfile, and build recipe. Prepare dependencies before measurement, then build with
-`cargo build --release --locked --offline`. Missing cached dependencies mean the reference
-comparison is unavailable, not that the Mox build should fetch them. A reference executable
-and automated comparison runner are not supplied by this methodology.
+Mox measurements must not download dependencies or contact external services. The Tokio reference
+source and automated comparison runner are supplied under `bench/tokio/` and `bench/compare.py`.
+CI generates and archives the real `Cargo.lock`, fetches dependencies before trials, and builds
+with `cargo build --release --locked --offline`. Local measurements must likewise prepare
+dependencies before benchmarking; missing cached dependencies mean the comparison is unavailable,
+not that the Mox build should fetch them.
 
 Use loopback (`127.0.0.1`) by default. External hosts are an optional, separately reported
 experiment on a controlled private network. Never mix loopback and physical-network results.

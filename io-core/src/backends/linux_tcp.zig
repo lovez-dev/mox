@@ -73,15 +73,10 @@ pub fn createSocket(family: Family) Error!i32 {
     if (comptime !is_supported) {
         return error.Unsupported;
     }
-    const domain: u32 = switch (family) {
-        .ip4 => native.linux.AF.INET,
-        .ip6 => native.linux.AF.INET6,
-    };
-    return @intCast(try native.result(native.linux.socket(
-        domain,
-        native.linux.SOCK.STREAM | native.linux.SOCK.NONBLOCK | native.linux.SOCK.CLOEXEC,
-        native.linux.IPPROTO.TCP,
-    )));
+    return native.createSocket(switch (family) {
+        .ip4 => .ip4,
+        .ip6 => .ip6,
+    }, true);
 }
 
 /// Creates, configures, binds, and listens; failures close the partially created fd.
@@ -93,25 +88,20 @@ pub fn listen(address: Address, options: ListenOptions) Error!i32 {
     if (options.backlog == 0 or options.backlog > std.math.maxInt(i32)) {
         return error.InvalidArgument;
     }
-    var fd = try createSocket(switch (address) {
+    const fd = try createSocket(switch (address) {
         .ip4 => .ip4,
         .ip6 => .ip6,
     });
-    errdefer native.closeDiscard(&fd);
+    errdefer native.closeDiscard(fd);
 
     if (options.reuse_address) {
-        try native.setOption(fd, native.linux.SOL.SOCKET, native.linux.SO.REUSEADDR, 1);
+        try native.setReuseAddress(fd);
     }
     if (address == .ip6) {
-        try native.setOption(
-            fd,
-            native.linux.SOL.IPV6,
-            native.linux.IPV6.V6ONLY,
-            @intFromBool(options.ipv6_only),
-        );
+        try native.setIpv6Only(fd, options.ipv6_only);
     }
     try bind(fd, address);
-    _ = try native.result(native.linux.listen(fd, options.backlog));
+    try native.listenSocket(fd, @intCast(options.backlog));
     return fd;
 }
 
@@ -121,8 +111,7 @@ pub fn bind(fd: i32, address: Address) Error!void {
         return error.Unsupported;
     }
     try validateFd(fd);
-    const encoded = native.encode(address);
-    _ = try native.result(native.linux.bind(fd, @ptrCast(&encoded.storage), encoded.len));
+    try native.bindSocket(fd, address);
 }
 
 pub fn localAddress(fd: i32) Error!Address {
@@ -130,10 +119,7 @@ pub fn localAddress(fd: i32) Error!Address {
         return error.Unsupported;
     }
     try validateFd(fd);
-    var storage: native.linux.sockaddr.storage = undefined;
-    var len: native.linux.socklen_t = @sizeOf(@TypeOf(storage));
-    _ = try native.result(native.linux.getsockname(fd, @ptrCast(&storage), &len));
-    return native.decode(&storage, len);
+    return native.localAddress(fd);
 }
 
 /// Accepts one connection with NONBLOCK|CLOEXEC, regardless of listener inheritance.
@@ -144,16 +130,8 @@ pub fn accept(fd: i32) Error!Accepted {
         return error.Unsupported;
     }
     try validateFd(fd);
-    var storage: native.linux.sockaddr.storage = undefined;
-    var len: native.linux.socklen_t = @sizeOf(@TypeOf(storage));
-    var accepted_fd: i32 = @intCast(try native.acceptResult(native.linux.accept4(
-        fd,
-        @ptrCast(&storage),
-        &len,
-        native.linux.SOCK.NONBLOCK | native.linux.SOCK.CLOEXEC,
-    )));
-    errdefer native.closeDiscard(&accepted_fd);
-    return .{ .fd = accepted_fd, .peer = try native.decode(&storage, len) };
+    const accepted = try native.acceptSocket(fd);
+    return .{ .fd = accepted.fd, .peer = accepted.peer };
 }
 
 /// On failure the buffer prefix is unspecified and no bytes are reported consumed.
@@ -165,14 +143,7 @@ pub fn recv(fd: i32, buffer: []u8) Error!usize {
     if (buffer.len == 0) {
         return 0;
     }
-    return native.result(native.linux.recvfrom(
-        fd,
-        buffer.ptr,
-        buffer.len,
-        native.linux.MSG.DONTWAIT,
-        null,
-        null,
-    ));
+    return native.recvSocket(fd, buffer);
 }
 
 /// Borrows immutable bytes until return. MSG_NOSIGNAL prevents SIGPIPE termination.
@@ -184,14 +155,7 @@ pub fn send(fd: i32, bytes: []const u8) Error!usize {
     if (bytes.len == 0) {
         return 0;
     }
-    return native.result(native.linux.sendto(
-        fd,
-        bytes.ptr,
-        bytes.len,
-        native.linux.MSG.NOSIGNAL | native.linux.MSG.DONTWAIT,
-        null,
-        0,
-    ));
+    return native.sendSocket(fd, bytes);
 }
 
 /// Shuts down a direction without relinquishing descriptor ownership.
@@ -200,12 +164,11 @@ pub fn shutdown(fd: i32, how: ShutdownHow) Error!void {
         return error.Unsupported;
     }
     try validateFd(fd);
-    const direction: i32 = switch (how) {
-        .recv => native.linux.SHUT.RD,
-        .send => native.linux.SHUT.WR,
-        .both => native.linux.SHUT.RDWR,
-    };
-    _ = try native.result(native.linux.shutdown(fd, direction));
+    try native.shutdownSocket(fd, switch (how) {
+        .recv => .recv,
+        .send => .send,
+        .both => .both,
+    });
 }
 
 /// Returns and CLEARS SO_ERROR. null means no pending error; the error-union failure
@@ -215,22 +178,7 @@ pub fn pendingError(fd: i32) Error!?Error {
         return error.Unsupported;
     }
     try validateFd(fd);
-    var code: i32 = 0;
-    var len: native.linux.socklen_t = @sizeOf(i32);
-    _ = try native.result(native.linux.getsockopt(
-        fd,
-        native.linux.SOL.SOCKET,
-        native.linux.SO.ERROR,
-        std.mem.asBytes(&code).ptr,
-        &len,
-    ));
-    if (len != @sizeOf(i32) or code < 0 or code > std.math.maxInt(u16)) {
-        return error.Unexpected;
-    }
-    if (code == 0) {
-        return null;
-    }
-    return native.mapError(@fromBackingInt(@intCast(code)));
+    return native.pendingSocketError(fd);
 }
 
 /// Consumes *fd and sets it to -1 before close, including when close returns an error.
@@ -247,7 +195,7 @@ pub fn close(fd: *i32) Error!void {
     try validateFd(fd.*);
     const owned = fd.*;
     fd.* = invalid_fd;
-    _ = try native.result(native.linux.close(owned));
+    try native.closeOnce(owned);
 }
 
 fn validateFd(fd: i32) Error!void {
@@ -256,133 +204,7 @@ fn validateFd(fd: i32) Error!void {
     }
 }
 
-const native = if (is_supported) struct {
-    const linux = std.os.linux;
-    const Encoded = struct {
-        storage: linux.sockaddr.storage,
-        len: linux.socklen_t,
-    };
-
-    fn encode(address: Address) Encoded {
-        var encoded: Encoded = .{ .storage = std.mem.zeroes(linux.sockaddr.storage), .len = 0 };
-        switch (address) {
-            .ip4 => |ip| {
-                const value: linux.sockaddr.in = .{
-                    .port = std.mem.nativeToBig(u16, ip.port),
-                    .addr = @bitCast(ip.bytes),
-                };
-                @as(*linux.sockaddr.in, @ptrCast(&encoded.storage)).* = value;
-                encoded.len = @sizeOf(@TypeOf(value));
-            },
-            .ip6 => |ip| {
-                const value: linux.sockaddr.in6 = .{
-                    .port = std.mem.nativeToBig(u16, ip.port),
-                    .flowinfo = ip.flow,
-                    .addr = ip.bytes,
-                    .scope_id = ip.interface.index,
-                };
-                @as(*linux.sockaddr.in6, @ptrCast(&encoded.storage)).* = value;
-                encoded.len = @sizeOf(@TypeOf(value));
-            },
-        }
-        return encoded;
-    }
-
-    fn decode(storage: *const linux.sockaddr.storage, len: linux.socklen_t) Error!Address {
-        if (len < @sizeOf(linux.sa_family_t) or len > @sizeOf(linux.sockaddr.storage)) {
-            return error.InvalidAddress;
-        }
-        switch (storage.family) {
-            linux.AF.INET => {
-                if (len < @sizeOf(linux.sockaddr.in)) {
-                    return error.InvalidAddress;
-                }
-                const ip: *const linux.sockaddr.in = @ptrCast(storage);
-                return .{ .ip4 = .{
-                    .bytes = @bitCast(ip.addr),
-                    .port = std.mem.bigToNative(u16, ip.port),
-                } };
-            },
-            linux.AF.INET6 => {
-                if (len < @sizeOf(linux.sockaddr.in6)) {
-                    return error.InvalidAddress;
-                }
-                const ip: *const linux.sockaddr.in6 = @ptrCast(storage);
-                return .{ .ip6 = .{
-                    .bytes = ip.addr,
-                    .port = std.mem.bigToNative(u16, ip.port),
-                    .flow = ip.flowinfo,
-                    .interface = .{ .index = ip.scope_id },
-                } };
-            },
-            else => return error.InvalidAddress,
-        }
-    }
-
-    fn setOption(fd: i32, level: i32, option: u32, value: i32) Error!void {
-        _ = try result(linux.setsockopt(
-            fd,
-            level,
-            option,
-            std.mem.asBytes(&value).ptr,
-            @sizeOf(i32),
-        ));
-    }
-
-    fn closeDiscard(fd: *i32) void {
-        // Construction cleanup has no resource left to recover if close reports an error.
-        const owned = fd.*;
-        fd.* = invalid_fd;
-        _ = linux.close(owned);
-    }
-
-    fn result(raw: usize) Error!usize {
-        const code = linux.errno(raw);
-        if (code == .SUCCESS) {
-            return raw;
-        }
-        return mapError(code);
-    }
-
-    fn acceptResult(raw: usize) Error!usize {
-        const code = linux.errno(raw);
-        if (code == .SUCCESS) return raw;
-        return mapAcceptError(code);
-    }
-
-    fn mapAcceptError(code: linux.E) Error {
-        return switch (code) {
-            .NETDOWN, .NETUNREACH, .HOSTDOWN, .HOSTUNREACH => error.TransientNetworkError,
-            .NONET, .NOPROTOOPT, .OPNOTSUPP, .PROTO => error.TransientNetworkError,
-            else => mapError(code),
-        };
-    }
-
-    fn mapError(code: linux.E) Error {
-        return switch (code) {
-            .AGAIN => error.WouldBlock,
-            .INTR => error.Interrupted,
-            .BADF, .NOTSOCK => error.InvalidDescriptor,
-            .INVAL => error.InvalidArgument,
-            .ACCES, .PERM => error.AccessDenied,
-            .ADDRINUSE => error.AddressInUse,
-            .ADDRNOTAVAIL => error.AddressNotAvailable,
-            .CONNABORTED => error.ConnectionAborted,
-            .CONNRESET => error.ConnectionReset,
-            .CONNREFUSED => error.ConnectionRefused,
-            .NOTCONN => error.NotConnected,
-            .PIPE, .SHUTDOWN => error.BrokenPipe,
-            .NETDOWN => error.NetworkDown,
-            .NETUNREACH => error.NetworkUnreachable,
-            .HOSTUNREACH => error.HostUnreachable,
-            .TIMEDOUT => error.TimedOut,
-            .MFILE, .NFILE => error.ResourceLimit,
-            .NOMEM, .NOBUFS => error.SystemResources,
-            .NOSYS, .AFNOSUPPORT, .PROTONOSUPPORT, .OPNOTSUPP => error.Unsupported,
-            else => error.Unexpected,
-        };
-    }
-} else struct {};
+const native = if (is_supported) @import("linux_abi.zig") else struct {};
 
 test "numeric addresses preserve port and reject DNS names" {
     const ip4 = try parseAddress("127.0.0.1", 43210);
@@ -394,56 +216,6 @@ test "numeric addresses preserve port and reject DNS names" {
     try std.testing.expectEqual(@as(u8, 1), ip6.ip6.bytes[15]);
     try std.testing.expectError(error.InvalidAddress, parseAddress("localhost", 80));
     try std.testing.expectError(error.InvalidAddress, parseAddress("", 80));
-}
-
-test "Linux address encoding preserves IPv4 and scoped IPv6 values" {
-    if (comptime !is_supported) {
-        return error.SkipZigTest;
-    }
-    const ip4 = try parseAddress("192.0.2.15", 49152);
-    var ip6 = try parseAddress("fe80::1234", 54321);
-    ip6.ip6.flow = 0x12345;
-    ip6.ip6.interface.index = 7;
-    const encoded4 = native.encode(ip4);
-    const encoded6 = native.encode(ip6);
-
-    try std.testing.expectEqualDeep(ip4, try native.decode(&encoded4.storage, encoded4.len));
-    try std.testing.expectEqualDeep(ip6, try native.decode(&encoded6.storage, encoded6.len));
-    try std.testing.expectError(error.InvalidAddress, native.decode(&encoded6.storage, 2));
-}
-
-test "Linux raw errors retain retry and peer failure distinctions" {
-    if (comptime !is_supported) {
-        return error.SkipZigTest;
-    }
-    const again: usize = @bitCast(-@as(isize, @backingInt(native.linux.E.AGAIN)));
-    const interrupted: usize = @bitCast(-@as(isize, @backingInt(native.linux.E.INTR)));
-
-    try std.testing.expectError(error.WouldBlock, native.result(again));
-    try std.testing.expectError(error.Interrupted, native.result(interrupted));
-    try std.testing.expectEqual(@as(usize, 23), try native.result(23));
-    try std.testing.expectEqual(error.BrokenPipe, native.mapError(.PIPE));
-    try std.testing.expectEqual(error.ConnectionReset, native.mapError(.CONNRESET));
-}
-
-test "accept classifies pending network failures as retryable" {
-    if (comptime !is_supported) {
-        return error.SkipZigTest;
-    }
-    const codes = [_]native.linux.E{
-        .NETDOWN,
-        .NETUNREACH,
-        .HOSTDOWN,
-        .HOSTUNREACH,
-        .NONET,
-        .NOPROTOOPT,
-        .OPNOTSUPP,
-        .PROTO,
-    };
-    for (codes) |code| {
-        try std.testing.expectEqual(error.TransientNetworkError, native.mapAcceptError(code));
-    }
-    try std.testing.expectEqual(error.ConnectionAborted, native.mapAcceptError(.CONNABORTED));
 }
 
 test "Linux rejects invalid descriptors before attempting socket operations" {
@@ -469,7 +241,6 @@ test "Linux listener binds an ephemeral port and accept creates nonblocking cloe
     if (comptime !is_supported) {
         return error.SkipZigTest;
     }
-    const linux = std.os.linux;
     const address = try parseAddress("127.0.0.1", 0);
     var listener = try listen(address, .{});
     defer close(&listener) catch unreachable;
@@ -477,23 +248,15 @@ test "Linux listener binds an ephemeral port and accept creates nonblocking cloe
     try std.testing.expect(bound.getPort() != 0);
     try std.testing.expectError(error.WouldBlock, accept(listener));
 
-    const client_raw = try native.result(linux.socket(
-        linux.AF.INET,
-        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
-        linux.IPPROTO.TCP,
-    ));
-    var client: i32 = @intCast(client_raw);
+    var client = try native.createSocket(.ip4, false);
     defer close(&client) catch unreachable;
-    const encoded = native.encode(bound);
-    _ = try native.result(linux.connect(client, @ptrCast(&encoded.storage), encoded.len));
+    try native.connectSocket(client, bound);
 
     var accepted = try accept(listener);
     defer close(&accepted.fd) catch unreachable;
-    const status_flags_raw = try native.result(linux.fcntl(accepted.fd, linux.F.GETFL, 0));
-    const status_flags: linux.O = @bitCast(@as(u32, @intCast(status_flags_raw)));
-    const descriptor_flags = try native.result(linux.fcntl(accepted.fd, linux.F.GETFD, 0));
-    try std.testing.expect(status_flags.NONBLOCK);
-    try std.testing.expect(descriptor_flags & @as(usize, @intCast(linux.FD_CLOEXEC)) != 0);
+    const flags = try native.descriptorFlags(accepted.fd);
+    try std.testing.expect(flags.nonblocking);
+    try std.testing.expect(flags.close_on_exec);
     try std.testing.expectEqual(@as(?Error, null), try pendingError(accepted.fd));
 }
 
