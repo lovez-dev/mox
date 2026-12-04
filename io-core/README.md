@@ -19,12 +19,13 @@ later implement an appropriate file interface without becoming a dependency of t
 
 ## Current native loop
 
-`mox.native.Loop` is an experimental, bounded, caller-thread Linux TCP readiness
-loop built on nonblocking sockets and epoll. It supports numeric IPv4/IPv6
-listeners, one pending accept operation per listener, and one outstanding read
-and write per stream. It attempts each operation immediately before waiting for
-readiness. Windows and macOS expose the same type surface but return
-`Unsupported`; `Runtime` remains a separate control-plane component.
+`mox.native.Loop` provides experimental, bounded native TCP completion loops on Linux and
+Windows. Linux uses nonblocking sockets and epoll; Windows uses overlapped Winsock and IOCP.
+Both support numeric IPv4/IPv6 listeners, one pending accept per listener, and one outstanding
+read and write per stream. Submission attempts the operation immediately before waiting for
+readiness or a completion packet. The macOS/FreeBSD socket and kqueue primitives compile as
+separate backends, but the public native loop is not yet integrated there and reports
+`Unsupported`. `Runtime` remains a separate control-plane component.
 
 The loop does not implement active connect, UDP integration, per-operation
 deadlines, worker threads, or a cross-platform async runtime. Calls on an
@@ -32,12 +33,14 @@ initialized loop must be serialized by its owner, and the loop must not be
 copied. `runOnce`'s timeout is a poll wait duration, not an operation deadline.
 
 Read/write slices remain borrowed until the corresponding completion has been
-consumed and its ID released. `cancel` applies only while an operation is waiting
-for readiness; `close` cancels waiting operations and produces terminal
-completions. Before `deinit`, close every listener/stream and release every
-completion. Linux kernel interaction tests are present, but have not been
-executed on this Windows host. These limits are not a production-readiness or
-performance claim.
+consumed and its ID released. Linux cancellation applies to an operation waiting
+for readiness; Windows cancellation requests OS cancellation but retains the
+operation storage and borrowed buffers until its IOCP completion is dequeued and
+released. `close` cancels pending work and produces terminal completions. Before
+`deinit`, close every listener/stream and release every completion. CI runs actual
+Windows IOCP loopback tests and Windows echo protocol smoke. Linux kernel I/O tests
+execute on Linux CI. macOS/FreeBSD ABI and socket targets are compile-checked, but
+the BSD native event loop and its runtime behavior remain unimplemented.
 
 ## Installation and development
 
@@ -55,11 +58,12 @@ zig build -Doptimize=ReleaseSafe
 zig build test -Doptimize=ReleaseSafe
 ```
 
-CI runs those build and test modes on Linux, macOS, and Windows. Linux kernel
-interaction tests execute only on Linux; their compile-time skips on other hosts
-are not runtime validation. CI target coverage is not a platform support
-guarantee. A general application quick start remains withheld until native
-execution and lifecycle validation are complete.
+CI runs build and test modes on Linux, macOS, and Windows. Linux kernel and Windows IOCP
+integration tests execute on their respective hosted runners. macOS/FreeBSD native-loop runtime
+tests cannot pass yet because that loop is not implemented. Cross-compilation is not runtime
+validation, and CI target coverage alone does not establish production support. A general
+application quick start remains withheld until every advertised backend is integrated and
+validated.
 
 ## API and configuration
 
@@ -73,9 +77,9 @@ documented alongside their implemented options.
 
 Performance comparisons require matching workloads, compiler settings, hardware, and observable
 semantics. Throughput alone cannot establish parity: tail latency, CPU use, memory, and overload
-behavior also matter. The bounded-core runner is described in
-[bench/README.md](bench/README.md); it is a local smoke benchmark, not network I/O or a Tokio
-comparison. This README makes no performance-parity claim.
+behavior also matter. The paired network smoke and acceptance methodology is documented in
+[bench/README.md](bench/README.md); CI runs short correctness/performance smoke trials but makes no
+performance superiority claim. This README makes no performance-parity claim.
 
 ## License
 

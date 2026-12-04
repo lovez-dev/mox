@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: io-core-${{ github.workflow }}-${{ github.ref }}
+  group: io-core-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -46,6 +46,12 @@ jobs:
 
       - name: Build ReleaseSafe library
         run: zig build -Doptimize=ReleaseSafe --summary all
+
+      - name: Cross-compile Linux syscall ABI targets
+        run: |
+          zig build test-compile -Dtarget=x86_64-linux-musl --summary all
+          zig build test-compile -Dtarget=aarch64-linux-gnu --summary all
+          zig build test-compile -Dtarget=aarch64-linux-musl --summary all
 
       - name: Run core microbenchmark smoke tests
         env:
@@ -100,16 +106,25 @@ jobs:
       - name: Build ReleaseSafe library
         run: zig build -Doptimize=ReleaseSafe --summary all
 
-
       - name: Build native Windows echo smoke server
         if: matrix.os == 'windows-2022'
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
-          zig build-exe -O ReleaseFast --dep mox -Mroot=bench/echo.zig -Mmox=src/root.zig -femit-bin=out/mox-echo.exe
+          zig --% build-exe -O ReleaseFast --dep mox -Mroot=bench/echo.zig -Mmox=src/root.zig -femit-bin=out/mox-echo.exe
 
       - name: Verify Windows echo fragmentation and half-close
         if: matrix.os == 'windows-2022'
         run: python bench/echo_smoke.py out/mox-echo.exe
+
+      - name: Cross-compile Intel macOS and FreeBSD targets
+        if: matrix.os == 'macos-14'
+        run: |
+          zig build test-compile -Dtarget=x86_64-macos --summary all
+          zig build test-compile -Dtarget=x86_64-freebsd --summary all
+
+      - name: Cross-compile Windows ARM64 target
+        if: matrix.os == 'windows-2022'
+        run: zig build test-compile -Dtarget=aarch64-windows-msvc --summary all
 
   linux-sanitizers:
     name: Linux / ThreadSanitizer and Valgrind
@@ -135,7 +150,7 @@ jobs:
       - name: Build the complete root test executable
         run: |
           mkdir -p out/sanitizers
-          zig test src/root.zig -O safe --test-no-exec -femit-bin=out/sanitizers/root-tests
+          zig test src/root.zig -O safe -mcpu baseline --test-no-exec -femit-bin=out/sanitizers/root-tests
 
       - name: Run root tests under Valgrind
         run: |
@@ -171,11 +186,15 @@ jobs:
           python3 -m py_compile bench/compare.py
           python3 bench/compare.py --self-test
 
-      - name: Generate and prepare the pinned Tokio lockfile
+      - name: Install current Cargo for lockfile generation
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Generate a Rust-1.84-compatible Tokio lockfile and prepare dependencies
         run: |
-          cargo generate-lockfile --manifest-path bench/tokio/Cargo.toml
-          cargo fetch --manifest-path bench/tokio/Cargo.toml --locked
-          cargo build --manifest-path bench/tokio/Cargo.toml --release --locked --offline --bins
+          cargo +stable generate-lockfile --manifest-path bench/tokio/Cargo.toml
+          cargo +stable update --manifest-path bench/tokio/Cargo.toml -p backtrace --precise 0.3.76
+          cargo +1.84.1 fetch --manifest-path bench/tokio/Cargo.toml --locked
+          cargo +1.84.1 build --manifest-path bench/tokio/Cargo.toml --release --locked --offline --bins
 
       - name: Build the native echo server
         run: |
