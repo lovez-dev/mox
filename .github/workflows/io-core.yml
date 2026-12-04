@@ -80,7 +80,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, windows-2022]
+        os: [macos-15, windows-2022]
     timeout-minutes: 30
     defaults:
       run:
@@ -117,7 +117,7 @@ jobs:
         run: python bench/echo_smoke.py out/mox-echo.exe
 
       - name: Cross-compile Intel macOS and FreeBSD targets
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         run: |
           zig build test-compile -Dtarget=x86_64-macos --summary all
           zig build test-compile -Dtarget=x86_64-freebsd --summary all
@@ -186,13 +186,8 @@ jobs:
           python3 -m py_compile bench/compare.py
           python3 bench/compare.py --self-test
 
-      - name: Install current Cargo for lockfile generation
-        run: rustup toolchain install stable --profile minimal
-
-      - name: Generate a Rust-1.84-compatible Tokio lockfile and prepare dependencies
+      - name: Verify and prepare the pinned Tokio reference
         run: |
-          cargo +stable generate-lockfile --manifest-path bench/tokio/Cargo.toml
-          cargo +stable update --manifest-path bench/tokio/Cargo.toml -p backtrace --precise 0.3.76
           cargo +1.84.1 fetch --manifest-path bench/tokio/Cargo.toml --locked
           cargo +1.84.1 build --manifest-path bench/tokio/Cargo.toml --release --locked --offline --bins
 
@@ -216,7 +211,7 @@ jobs:
             --warmup 1 \
             --duration 1
 
-      - name: Upload TCP smoke records and generated lockfile
+      - name: Upload TCP smoke records and pinned lockfile
         if: always()
         uses: actions/upload-artifact@v4
         with:
