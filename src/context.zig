@@ -1,0 +1,349 @@
+//! Request context, parameters, and application callback contracts.
+
+const std = @import("std");
+const http = @import("http.zig");
+const mox_io = @import("mox_io");
+const Response = @import("response.zig").Response;
+
+/// Decode a URL-encoded slice using gpa, normally the request arena ctx.gpa.
+/// %XX accepts either hexadecimal case; + becomes a space for form encoding.
+/// If s contains neither % nor +, the result borrows s without allocating: keep
+/// s valid while using the result and do not free the result. Otherwise, the
+/// caller owns an exact-length allocation from gpa and must release it with gpa
+/// or its owning arena. The input is never modified.
+/// Malformed or truncated escapes return InvalidEncoding without retaining an allocation.
+pub fn urlDecode(gpa: std.mem.Allocator, s: []const u8) ![]const u8 {
+    // Return the original slice when no decoding is needed.
+    if (std.mem.indexOfScalar(u8, s, '%') == null and std.mem.indexOfScalar(u8, s, '+') == null) {
+        return s;
+    }
+    // First validate and calculate the exact result length. Returning a shortened
+    // slice of an input-sized allocation would violate the allocator's free contract.
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '+') {
+            out_len += 1;
+            i += 1;
+        } else if (s[i] == '%') {
+            if (i + 2 >= s.len) {
+                return error.InvalidEncoding;
+            }
+            _ = std.fmt.charToDigit(s[i + 1], 16) catch return error.InvalidEncoding;
+            _ = std.fmt.charToDigit(s[i + 2], 16) catch return error.InvalidEncoding;
+            out_len += 1;
+            i += 3;
+        } else {
+            out_len += 1;
+            i += 1;
+        }
+    }
+    // Allocate the exact length and decode on the second pass.
+    const out = try gpa.alloc(u8, out_len);
+    errdefer gpa.free(out);
+    var w: usize = 0;
+    i = 0;
+    while (i < s.len) {
+        if (s[i] == '+') {
+            out[w] = ' ';
+            w += 1;
+            i += 1;
+        } else if (s[i] == '%') {
+            // Validated on the first pass.
+            const hi = std.fmt.charToDigit(s[i + 1], 16) catch unreachable;
+            const lo = std.fmt.charToDigit(s[i + 2], 16) catch unreachable;
+            out[w] = (hi << 4) | lo;
+            w += 1;
+            i += 3;
+        } else {
+            out[w] = s[i];
+            w += 1;
+            i += 1;
+        }
+    }
+    return out;
+}
+
+/// Path parameters captured for one request. Values borrow slices of the request target.
+pub const Params = struct {
+    items: [max]Item = undefined,
+    len: usize = 0,
+
+    pub const max = 8;
+
+    pub const Item = struct { name: []const u8, value: []const u8 };
+
+    pub fn get(self: *const Params, name: []const u8) ?[]const u8 {
+        for (self.items[0..self.len]) |item| {
+            if (std.mem.eql(u8, item.name, name)) {
+                return item.value;
+            }
+        }
+        return null;
+    }
+
+    /// Store a parameter captured during route matching.
+    pub fn push(self: *Params, name: []const u8, value: []const u8) bool {
+        if (self.len == max) {
+            return false;
+        }
+        self.items[self.len] = .{ .name = name, .value = value };
+        self.len += 1;
+        return true;
+    }
+};
+
+/// Per-request state passed to handlers and middleware, valid during invocation.
+pub const Context = struct {
+    /// Socket peer, independent of untrusted forwarded request headers.
+    peer: mox_io.types.Peer = .unknown,
+    /// Borrowed server metrics; do not retain beyond the request or reset it.
+    metrics: ?*@import("server/metrics.zig").Collector = null,
+    /// Borrowed application data; the configured pointee type must match any cast.
+    /// Do not free it or retain it beyond the server lifetime.
+    application_state: ?*anyopaque = null,
+    /// Borrowed configured middleware state; valid for this request only.
+    rate_limit_state: ?*@import("middleware/rate_limit.zig").RateLimitState = null,
+    request_ids: ?*@import("middleware/logging.zig").RequestIds = null,
+    gpa: std.mem.Allocator,
+    request: *const http.Request,
+
+    /// Matched route template, borrowed for the request; null when no route matched.
+    route_path: ?[]const u8 = null,
+
+    /// Captured path parameters, valid for this request only.
+    params: *const Params,
+
+    /// Completed request body, or an empty slice. Borrows the receive buffer without allocation.
+    body: []const u8 = "",
+
+    /// Read a raw, undecoded path parameter.
+    pub fn param(self: *const Context, name: []const u8) ?[]const u8 {
+        return self.params.get(name);
+    }
+
+    /// URL-decode a path parameter: %XX escapes and + as a space.
+    /// The decoded value uses ctx.gpa and remains valid until the request ends.
+    pub fn paramDecoded(self: *const Context, name: []const u8) !?[]const u8 {
+        const raw = self.params.get(name) orelse return null;
+        return try urlDecode(self.gpa, raw);
+    }
+
+    /// Read a query parameter from ?key=val&... without allocation.
+    /// The value borrows request.target and remains encoded; use queryDecoded for decoding.
+    pub fn query(self: *const Context, name: []const u8) ?[]const u8 {
+        const target = self.request.target;
+        const q_start = (std.mem.indexOfScalar(u8, target, '?') orelse return null) + 1;
+        var pairs = std.mem.splitScalar(u8, target[q_start..], '&');
+        while (pairs.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            if (std.mem.eql(u8, pair[0..eq], name)) {
+                return pair[eq + 1 ..];
+            }
+        }
+        return null;
+    }
+
+    /// URL-decode a query parameter using the request arena.
+    /// Missing parameters return null; invalid % escapes return InvalidEncoding.
+    pub fn queryDecoded(self: *const Context, name: []const u8) !?[]const u8 {
+        const raw = self.query(name) orelse return null;
+        return try urlDecode(self.gpa, raw);
+    }
+
+    /// Parse the request body as T, returning std.json.Parsed(T).
+    /// In a mox server its arena uses ctx.gpa. Calling deinit is safe but optional,
+    /// because request cleanup reclaims the underlying arena.
+    pub fn json(self: *const Context, comptime T: type) !std.json.Parsed(T) {
+        return std.json.parseFromSlice(
+            T,
+            self.gpa,
+            self.body,
+            .{},
+        );
+    }
+
+    /// Read a named cookie from the raw Cookie header without allocation.
+    pub fn cookie(self: *const Context, name: []const u8) ?[]const u8 {
+        const hdr = self.request.header("cookie") orelse return null;
+        var parts = std.mem.splitSequence(u8, hdr, "; ");
+        while (parts.next()) |part| {
+            const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
+            const k = std.mem.trim(u8, part[0..eq], " ");
+            if (std.mem.eql(u8, k, name)) {
+                return part[eq + 1 ..];
+            }
+        }
+        return null;
+    }
+
+    /// Read a required path parameter, or return MissingParam.
+    pub fn requireParam(self: *const Context, name: []const u8) ![]const u8 {
+        return self.param(name) orelse error.MissingParam;
+    }
+
+    /// Read a required query parameter, or return MissingQuery.
+    pub fn requireQuery(self: *const Context, name: []const u8) ![]const u8 {
+        return self.query(name) orelse error.MissingQuery;
+    }
+
+    /// Read a required request header, or return MissingHeader.
+    pub fn requireHeader(self: *const Context, name: []const u8) ![]const u8 {
+        return self.request.header(name) orelse error.MissingHeader;
+    }
+};
+
+pub const Handler = *const fn (*Context) anyerror!Response;
+
+/// Called once for each request body segment on the event-loop thread.
+/// The final call has `final = true`; consumers must not retain `chunk`.
+pub const BodyChunkHandler = *const fn (*Context, ?*anyopaque, []const u8, bool) anyerror!void;
+
+pub const BodyStreamInit = *const fn (*Context) anyerror!?*anyopaque;
+
+pub const BodyStreamDeinit = *const fn (*Context, ?*anyopaque) void;
+
+pub const ErrorHandler = *const fn (*Context, anyerror) Response;
+
+// Tests.
+test "query parses URL query parameters" {
+    const req: http.Request = .{
+        .method = .GET,
+        .target = "/path?name=alice&age=30",
+        .path = "/path",
+        .version = "HTTP/1.1",
+        .head = "",
+        .body = "",
+        .keep_alive = true,
+    };
+    var params: Params = .{};
+    const ctx: Context = .{
+        .gpa = std.testing.allocator,
+        .request = &req,
+        .params = &params,
+        .body = "",
+    };
+    try std.testing.expectEqualStrings("alice", ctx.query("name").?);
+    try std.testing.expectEqualStrings("30", ctx.query("age").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), ctx.query("missing"));
+    // Lookup is case-sensitive.
+    try std.testing.expectEqual(@as(?[]const u8, null), ctx.query("NAME"));
+}
+
+test "query returns null without a query string" {
+    const req: http.Request = .{
+        .method = .GET,
+        .target = "/path",
+        .path = "/path",
+        .version = "HTTP/1.1",
+        .head = "",
+        .body = "",
+        .keep_alive = true,
+    };
+    var params: Params = .{};
+    const ctx: Context = .{
+        .gpa = std.testing.allocator,
+        .request = &req,
+        .params = &params,
+    };
+    try std.testing.expectEqual(@as(?[]const u8, null), ctx.query("key"));
+}
+
+test "ctx.json parses a JSON request body" {
+    const body = "{\"n\":42}";
+    const req: http.Request = .{
+        .method = .POST,
+        .target = "/",
+        .path = "/",
+        .version = "HTTP/1.1",
+        .head = "",
+        .body = body,
+        .keep_alive = false,
+    };
+    var params: Params = .{};
+    const ctx: Context = .{
+        .gpa = std.testing.allocator,
+        .request = &req,
+        .params = &params,
+        .body = body,
+    };
+
+    const T = struct { n: i64 };
+    const parsed = try ctx.json(T);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 42), parsed.value.n);
+}
+
+test "urlDecode decodes percent escapes and plus signs" {
+    const gpa = std.testing.allocator;
+    // Accept spaces, escaped slashes, plus signs, and both hexadecimal cases.
+    const a = try urlDecode(gpa, "hello%20world+again");
+    defer gpa.free(a);
+    try std.testing.expectEqualStrings("hello world again", a);
+
+    const b = try urlDecode(gpa, "a%2Fb%3Dc%25d");
+    defer gpa.free(b);
+    try std.testing.expectEqualStrings("a/b=c%d", b);
+
+    // Mixed hexadecimal case.
+    const c = try urlDecode(gpa, "%4a%4A");
+    defer gpa.free(c);
+    try std.testing.expectEqualStrings("JJ", c);
+}
+
+test "urlDecode returns unencoded input without allocation" {
+    const gpa = std.testing.allocator;
+    // Return the input slice directly; testing.allocator verifies that no allocation leaks.
+    const s = "plain-ascii-only";
+    const out = try urlDecode(gpa, s);
+    try std.testing.expectEqualStrings(s, out);
+    try std.testing.expect(out.ptr == s.ptr);
+}
+
+test "urlDecode rejects malformed escapes with InvalidEncoding" {
+    const gpa = std.testing.allocator;
+    // Truncated escape: fewer than two digits after %.
+    try std.testing.expectError(error.InvalidEncoding, urlDecode(gpa, "abc%2"));
+    try std.testing.expectError(error.InvalidEncoding, urlDecode(gpa, "abc%"));
+    // Non-hexadecimal digits.
+    try std.testing.expectError(error.InvalidEncoding, urlDecode(gpa, "abc%zz"));
+    try std.testing.expectError(error.InvalidEncoding, urlDecode(gpa, "abc%g1"));
+}
+
+test "ctx.queryDecoded and paramDecoded decode values" {
+    const gpa = std.testing.allocator;
+    const req = http.Request{
+        .method = .GET,
+        .target = "/u/john%20doe?name=Jane+Doe&city=%E5%8C%97%E4%BA%AC",
+        .path = "/u/john%20doe",
+        .version = "HTTP/1.1",
+        .head = "GET /u/john%20doe?name=Jane+Doe HTTP/1.1\r\n",
+        .body = "",
+        .keep_alive = true,
+    };
+    var params: Params = .{};
+    _ = params.push("user", "john%20doe");
+    var ctx = Context{ .gpa = gpa, .request = &req, .params = &params };
+
+    // query preserves the raw encoded value.
+    try std.testing.expectEqualStrings("Jane+Doe", ctx.query("name").?);
+
+    // queryDecoded converts + to a space.
+    const name = (try ctx.queryDecoded("name")).?;
+    defer gpa.free(name);
+    try std.testing.expectEqualStrings("Jane Doe", name);
+
+    // Multibyte UTF-8: the percent-encoded value represents Beijing in Chinese.
+    const city = (try ctx.queryDecoded("city")).?;
+    defer gpa.free(city);
+    try std.testing.expectEqualStrings("\u{5317}\u{4eac}", city);
+
+    // paramDecoded decodes path parameters.
+    const user = (try ctx.paramDecoded("user")).?;
+    defer gpa.free(user);
+    try std.testing.expectEqualStrings("john doe", user);
+
+    // Missing parameters return null rather than an error.
+    try std.testing.expect((try ctx.queryDecoded("nope")) == null);
+    try std.testing.expect((try ctx.paramDecoded("nope")) == null);
+}

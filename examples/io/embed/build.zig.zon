@@ -1,0 +1,13 @@
+.{
+    .name = .mox_io_embed_example,
+    .fingerprint = 0x8b727fde24b6d326,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.14.1",
+    .dependencies = .{ .mox = .{ .path = "../../.." } },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "main.zig",
+        "assets",
+    },
+}
