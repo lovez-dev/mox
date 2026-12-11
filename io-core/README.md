@@ -20,16 +20,21 @@ read-only filesystem can implement a file interface without becoming a dependenc
 
 ## Current native loop
 
-`mox.native.Loop` provides bounded TCP completion loops using Linux epoll, Windows IOCP,
+`mox.native.Loop` provides bounded TCP completion loops using Linux io_uring, Windows IOCP,
 and macOS/FreeBSD kqueue. Numeric IPv4/IPv6 listeners and active connections are supported,
 with one pending accept per listener and one pending read and write per stream.
+Linux initialization requires kernel io_uring support and permission to create rings. It returns
+a specific initialization error when io_uring is unavailable; it never silently falls back to epoll.
+The separate epoll implementation remains available as a low-level module.
 `submitConnect(address, user_data)` delivers `.connected: Stream` on success; failed or cancelled
 connections retain no caller-owned socket. Successful accept/connect completions transfer a stream
 that must be closed independently of releasing the completion.
 
 Calls must be serialized by one owner, and initialized loops must not be copied. Read/write slices
-remain borrowed through completion release. Linux/BSD cancellation removes readiness interests;
-Windows cancellation retains native storage and buffers until IOCP dequeue. A cancellation request
+remain borrowed through completion release. Linux uses native ACCEPT/CONNECT/RECV/SEND
+submissions and ASYNC_CANCEL; buffers and operation storage remain pinned until the target CQE
+retires, even if a cancellation CQE arrives first. Windows similarly waits for IOCP dequeue.
+BSD cancellation removes readiness interests. A cancellation request
 may race with success. Drain `takeCompleted()` and call `release(id)` for every result, including
 cancellation and failure. Close every listener/stream and cancel private pending connects before
 `deinit`. Raw `runOnce(timeout_ns)` limits the poll wait; it does not set an operation deadline.
@@ -106,12 +111,15 @@ zig build test -Doptimize=ReleaseSafe
 ```
 
 CI runs formatting once on Linux and ReleaseSafe unit/native-loop tests on Linux, Windows and
-macOS. Benchmarks, protocol smoke, sanitizers and cross-compilation are optional local checks.
+macOS, including the real HTTP protocol regression client. Sanitizers and cross-compilation
+are separate checks. Performance runs are restricted to GitHub Actions.
 FreeBSD runtime validation requires a native runner.
 
-For optional performance measurements and the pinned Tokio reference, see
-[bench/README.md](bench/README.md). Record matching workloads, compiler settings and hardware;
-short loopback smoke measurements do not establish performance parity.
+The [HTTP comparison workflow](../bench/http/README.md) measures the complete framework
+against pinned axum and fasthttp versions on the same CI runner. The older
+[core benchmark guide](bench/README.md) describes the core/Tokio harness. Measurements must
+record matching workloads, compiler settings and hardware; no performance claim is implied
+by compilation, protocol smoke, or a single short run.
 
 ## License
 

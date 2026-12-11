@@ -24,6 +24,17 @@ pub const logging = @import("middleware/logging.zig").logging;
 pub const jsonLog = @import("middleware/logging.zig").jsonLog;
 pub const requestId = @import("middleware/logging.zig").requestId;
 pub const RequestIds = @import("middleware/logging.zig").RequestIds;
+pub const BearerVerifier = @import("middleware/auth.zig").BearerVerifier;
+pub const bearerAuth = @import("middleware/auth.zig").bearerAuth;
+pub const bearerGuard = @import("middleware/auth.zig").bearerGuard;
+pub const SecurityHeadersOptions = @import("middleware/security.zig").SecurityHeadersOptions;
+pub const HstsOptions = @import("middleware/security.zig").HstsOptions;
+pub const securityHeaders = @import("middleware/security.zig").securityHeaders;
+
+test "authentication and security middleware regression modules" {
+    _ = @import("middleware/auth.zig");
+    _ = @import("middleware/security.zig");
+}
 
 /// Return 401 unless the named header matches exactly.
 pub fn requireHeader(comptime name: []const u8, comptime value: []const u8) Middleware {

@@ -13,13 +13,22 @@ const Context = context.Context;
 const Response = @import("response.zig").Response;
 
 pub const Params = context.Params;
+pub const BeforeBody = context.BeforeBody;
 
 pub const Route = struct {
     method: std.http.Method,
     path: []const u8,
     handler: Handler,
 
-    /// Optional bounded-memory request body consumer for Content-Length bodies.
+    /// Header-only policy, invoked once before body init/consumption or the handler.
+    /// Return null to proceed; a response or error closes without body callbacks.
+    /// Runs on the event-loop thread and must return promptly without blocking.
+    before_body: ?BeforeBody = null,
+
+    /// Optional bounded-memory consumer for Content-Length and chunked bodies. Wire
+    /// chunk boundaries are not preserved; slices are borrowed for each callback only.
+    /// A validated body ends with exactly one final call (possibly empty). Invalid or
+    /// truncated bodies close without a final call; deinit still runs after successful init.
     on_body: ?BodyChunkHandler = null,
     body_stream_init: ?BodyStreamInit = null,
     body_stream_deinit: ?BodyStreamDeinit = null,
@@ -57,6 +66,7 @@ pub fn group(comptime prefix: []const u8, comptime defs: []const Route) []const 
                 // Concatenate strings at compile time.
                 .path = prefix ++ r.path,
                 .handler = r.handler,
+                .before_body = r.before_body,
                 .on_body = r.on_body,
                 .body_stream_init = r.body_stream_init,
                 .body_stream_deinit = r.body_stream_deinit,
@@ -96,6 +106,7 @@ pub const Entry = struct {
     path: []const u8 = "",
     method: std.http.Method,
     handler: Handler,
+    before_body: ?BeforeBody = null,
     on_body: ?BodyChunkHandler = null,
     body_stream_init: ?BodyStreamInit = null,
     body_stream_deinit: ?BodyStreamDeinit = null,
@@ -307,6 +318,7 @@ fn insert(gpa: std.mem.Allocator, root: *Node, route: Route) !void {
         .path = route.path,
         .method = route.method,
         .handler = route.handler,
+        .before_body = route.before_body,
         .on_body = route.on_body,
         .body_stream_init = route.body_stream_init,
         .body_stream_deinit = route.body_stream_deinit,
@@ -398,6 +410,26 @@ fn destroy(gpa: std.mem.Allocator, node: *Node) void {
 fn probe(ctx: *Context) !Response {
     _ = ctx;
     return .{ .body = "ok\n" };
+}
+
+test "route groups preserve pre-body policies through insertion and matching" {
+    const policy = struct {
+        fn check(_: *Context) !?Response {
+            return .{ .status = .unauthorized };
+        }
+    };
+    const grouped = comptime group("/api", &.{.{
+        .method = .POST,
+        .path = "/upload/:id",
+        .handler = probe,
+        .before_body = policy.check,
+    }});
+    var router = try Router.init(std.testing.allocator, grouped);
+    defer router.deinit();
+    var params: Params = .{};
+    const entry = router.matchEntry(.POST, "/api/upload/42", &params).?;
+    try std.testing.expectEqual(@as(?BeforeBody, policy.check), entry.before_body);
+    try std.testing.expectEqualStrings("42", params.get("id").?);
 }
 
 test "literal routes match, wrong method does not" {

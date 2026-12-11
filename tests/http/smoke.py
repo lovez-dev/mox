@@ -186,6 +186,173 @@ def fragmented_posts(port: int) -> None:
         wire.eof()
 
 
+def upload_state(port: int, upload_id: int) -> tuple[int, ...]:
+    with Wire(port) as wire:
+        wire.send(request("GET", f"/upload-state/{upload_id}", close=True))
+        status, _, body = wire.response()
+        require(status == 200, f"upload status failed: {status}")
+        return tuple(map(int, body.split()))
+
+
+def wait_upload(port: int, upload_id: int, expected: tuple[int, ...]) -> None:
+    deadline = time.monotonic() + 5
+    while True:
+        actual = upload_state(port, upload_id)
+        if actual == expected:
+            return
+        require(time.monotonic() < deadline, f"upload {upload_id}: {actual}, expected {expected}")
+
+
+def chunked_head(path: str, extra: bytes = b"") -> bytes:
+    return (
+        f"POST {path} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n".encode("ascii")
+        + extra + b"\r\n"
+    )
+
+
+def authenticated_uploads(port: int) -> None:
+    def check_state(upload_id: int, expected: tuple[int, ...]) -> None:
+        deadline = time.monotonic() + 5
+        while True:
+            with Wire(port) as wire:
+                wire.send(request("GET", f"/auth-upload-state/{upload_id}", close=True))
+                status, _, body = wire.response()
+                require(status == 200, f"auth upload state status: {status}")
+                actual = tuple(map(int, body.split()))
+            if actual == expected:
+                return
+            require(time.monotonic() < deadline, f"auth upload {upload_id}: {actual}, expected {expected}")
+
+    cases = (
+        (12, b"", 401, 0, 0),
+        (13, b"Authorization: Bearer wrong\r\n", 401, 1, 0),
+        (14, b"Authorization: Bearer upload-token\r\nauthorization: Bearer upload-token\r\n", 401, 0, 0),
+        (15, b"Authorization: Bearer a=b\r\n", 401, 0, 0),
+        (16, b"Authorization: Bearer unavailable\r\n", 503, 1, 1),
+    )
+    for upload_id, auth, status, calls, errors in cases:
+        with Wire(port) as wire:
+            # No body is sent: the response must precede body consumption or init.
+            wire.send(chunked_head(f"/auth-upload/{upload_id}", auth))
+            headers = expect_response(
+                wire, b"auth unavailable\n" if errors else b"unauthorized\n", status
+            )
+            require(headers.get(b"connection") == b"close", "auth rejection allowed reuse")
+            if not errors:
+                require(headers.get(b"www-authenticate") == b"Bearer", "missing bearer challenge")
+            wire.eof()
+        check_state(upload_id, (0, 0, 0, 0, 0, calls, errors))
+
+    # Already-buffered body and a pipelined request must not bypass rejection.
+    with Wire(port) as wire:
+        wire.send(request("POST", "/auth-upload/17", b"untrusted") + request("GET", "/"))
+        headers = expect_response(wire, b"unauthorized\n", 401)
+        require(headers.get(b"connection") == b"close", "buffered rejection allowed reuse")
+        wire.eof()
+    check_state(17, (0, 0, 0, 0, 0, 0, 0))
+
+    for upload_id, chunked in ((18, False), (19, True)):
+        payload = b"authorized upload" * 2048
+        auth = b"Authorization: bEaReR   upload-token\r\n"
+        with Wire(port) as wire:
+            if chunked:
+                head = chunked_head(f"/auth-upload/{upload_id}", auth)
+            else:
+                head = (
+                    f"POST /auth-upload/{upload_id} HTTP/1.1\r\nHost: localhost\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                ).encode("ascii") + auth + b"\r\n"
+            wire.send(head)
+            for offset in range(0, len(payload), 997):
+                part = payload[offset : offset + 997]
+                framed = f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n" if chunked else part
+                wire.send(framed)
+            if chunked:
+                wire.send(b"0\r\n\r\n")
+            wire.send(request("GET", "/", close=True))
+            expect_response(wire, b"uploaded\n")
+            expect_response(wire, HELLO)
+            wire.eof()
+        check_state(upload_id, (1, 1, 1, len(payload), 1, 1, 0))
+
+
+def streaming_uploads(port: int) -> None:
+    payload = bytes(range(256)) * 4096
+    with Wire(port) as wire:
+        wire.send(chunked_head("/upload/0"))
+        # The handler must observe a partial wire chunk before its CRLF or final chunk.
+        wire.send(f"{len(payload):x};foo=\"a;b\"\r\n".encode("ascii") + payload[:997])
+        wait_upload(port, 0, (1, 0, 0, 997, sum(payload[:997]), 0, 0))
+        for offset in range(997, len(payload), 4093):
+            wire.send(payload[offset : offset + 4093])
+        for byte in b"\r\n0\r\nX-Digest: accepted\r\n\r\n":
+            wire.send(bytes((byte,)))
+        wire.send(request("GET", "/", close=True))
+        expect_response(wire, b"uploaded\n")
+        expect_response(wire, HELLO)
+        wire.eof()
+    wait_upload(port, 0, (1, 1, 1, len(payload), sum(payload), 0, 0))
+
+    for upload_id, body in ((1, b"0\r\n\r\n"), (2, None)):
+        with Wire(port) as wire:
+            wire.send(
+                chunked_head(f"/upload/{upload_id}") + body
+                if body is not None
+                else request("POST", f"/upload/{upload_id}")
+            )
+            expect_response(wire, b"uploaded\n")
+            wire.send(request("GET", "/", close=True))
+            expect_response(wire, HELLO)
+            wire.eof()
+        wait_upload(port, upload_id, (1, 1, 1, 0, 0, 0, 0))
+
+    part = b"multipart\x00payload\xff" * 500
+    multipart = (
+        b"--BOUND\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"a.bin\"\r\n"
+        b"Content-Type: application/octet-stream\r\n\r\n" + part + b"\r\n--BOUND--\r\n"
+    )
+    with Wire(port) as wire:
+        wire.send(chunked_head("/multipart/3", b"Content-Type: multipart/form-data; boundary=BOUND\r\n"))
+        for offset in range(0, len(multipart), 7):
+            chunk = multipart[offset : offset + 7]
+            wire.send(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+        wire.send(b"0\r\n\r\n" + request("GET", "/", close=True))
+        expect_response(wire, b"uploaded\n")
+        expect_response(wire, HELLO)
+        wire.eof()
+    wait_upload(port, 3, (1, 1, 1, len(part), sum(part), 1, 1))
+
+
+def rejected_uploads(port: int) -> None:
+    cases = (
+        (4, "/upload/4", b"1\r\naX", 400, 1, ord("a")),
+        (5, "/upload/5", b"0\r\nContent-Length: 1\r\n\r\n", 400, 0, 0),
+        (6, "/upload/6", b"400001\r\n", 413, 0, 0),
+        (7, "/abort/7", b"1\r\na\r\n0\r\n\r\n", 400, 0, 0),
+        (8, "/upload/8", b"1;foo=\"bad\r\na\r\n0\r\n\r\n", 400, 0, 0),
+        (9, "/upload/9", b"0\r\nX: a\x00b\r\n\r\n", 400, 0, 0),
+    )
+    for upload_id, path, body, status, length, checksum in cases:
+        with Wire(port) as wire:
+            wire.send(chunked_head(path) + body)
+            actual, headers, _ = wire.response()
+            require(actual == status, f"upload {upload_id}: status {actual}, expected {status}")
+            require(headers.get(b"connection") == b"close", "invalid upload allowed reuse")
+            wire.eof()
+        wait_upload(port, upload_id, (1, 1, 0, length, checksum, 0, 0))
+
+    # EOF in a payload or the final trailer terminator must clean up without success.
+    for upload_id, body, length, checksum in (
+        (10, b"3\r\na", 1, ord("a")),
+        (11, b"0\r\nX: yes\r\n\r", 0, 0),
+    ):
+        with Wire(port) as wire:
+            wire.send(chunked_head(f"/upload/{upload_id}") + body)
+            wire.socket.shutdown(socket.SHUT_WR)
+            wire.eof()
+        wait_upload(port, upload_id, (1, 1, 0, length, checksum, 0, 0))
+
+
 def large_file_and_streams(port: int, static_data: bytes) -> None:
     with Wire(port) as wire:
         wire.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
@@ -382,6 +549,9 @@ def run(executable: Path) -> None:
                     cases = (
                         ("keepalive and pipelining", lambda: keepalive_pipeline(port)),
                         ("fragmented and chunked POST", lambda: fragmented_posts(port)),
+                        ("pre-body bearer guard and connection isolation", lambda: authenticated_uploads(port)),
+                        ("chunked streaming and multipart uploads", lambda: streaming_uploads(port)),
+                        ("upload rejection, EOF and cleanup", lambda: rejected_uploads(port)),
                         (
                             "large body, disk file, stream and SSE",
                             lambda: large_file_and_streams(port, static_data),

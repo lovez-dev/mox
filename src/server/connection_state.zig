@@ -39,9 +39,11 @@ pub const RequestState = struct {
     entry: ?routing.Entry = null,
     body_state: ?*anyopaque = null,
     body_initialized: bool = false,
+    body_stream_complete: bool = false,
     body_received: usize = 0,
     consumed: usize = 0,
     chunk_decoder: http.ChunkedDecoder = .{},
+    chunk_stream_decoder: http.ChunkedStreamDecoder = .{},
     admitted: bool = false,
     observation: Observation = .{},
     response: response_types.Response = .{},
@@ -55,10 +57,13 @@ pub const RequestState = struct {
         self.entry = null;
         self.params = .{};
         self.body_state = null;
+        self.body_initialized = false;
+        self.body_stream_complete = false;
         self.body_received = 0;
         self.consumed = 0;
         self.response = .{};
         self.chunk_decoder = .{};
+        self.chunk_stream_decoder = .{};
     }
 };
 

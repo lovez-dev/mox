@@ -26,6 +26,136 @@ fn echo(ctx: *mox.server.Context) !mox.response.Response {
     return .{ .body = ctx.body, .content_type = "application/octet-stream" };
 }
 
+const Upload = struct {
+    initialized: std.atomic.Value(usize) = .init(0),
+    deinitialized: std.atomic.Value(usize) = .init(0),
+    finals: std.atomic.Value(usize) = .init(0),
+    bytes: std.atomic.Value(usize) = .init(0),
+    sum: std.atomic.Value(usize) = .init(0),
+    parts: std.atomic.Value(usize) = .init(0),
+    multipart_complete: std.atomic.Value(usize) = .init(0),
+    handlers: std.atomic.Value(usize) = .init(0),
+    guard_calls: std.atomic.Value(usize) = .init(0),
+    error_calls: std.atomic.Value(usize) = .init(0),
+};
+
+const UploadState = struct {
+    upload: *Upload,
+    parser: ?mox.multipart.StreamParser = null,
+
+    fn part(ptr: ?*anyopaque, event: mox.multipart.StreamEvent) !void {
+        const self: *UploadState = @ptrCast(@alignCast(ptr.?));
+        switch (event) {
+            .part_begin => _ = self.upload.parts.fetchAdd(1, .release),
+            .part_data => |bytes| self.add(bytes),
+            .complete => _ = self.upload.multipart_complete.fetchAdd(1, .release),
+            .part_end => {},
+        }
+    }
+
+    fn add(self: *UploadState, bytes: []const u8) void {
+        var sum: usize = 0;
+        for (bytes) |byte| sum += byte;
+        _ = self.upload.sum.fetchAdd(sum, .release);
+        _ = self.upload.bytes.fetchAdd(bytes.len, .release);
+    }
+};
+
+fn uploadSlot(ctx: *mox.server.Context) !*Upload {
+    const id = try std.fmt.parseInt(usize, ctx.param("id").?, 10);
+    if (id >= application(ctx).uploads.len) return error.InvalidUploadId;
+    return &application(ctx).uploads[id];
+}
+
+fn uploadInit(ctx: *mox.server.Context) !?*anyopaque {
+    const upload = try uploadSlot(ctx);
+    const consumer = try ctx.gpa.create(UploadState);
+    consumer.* = .{ .upload = upload };
+    if (std.mem.eql(u8, ctx.route_path.?, "/multipart/:id")) {
+        const boundary = mox.multipart.extractBoundary(
+            try ctx.requireHeader("content-type"),
+        ) orelse return error.MissingBoundary;
+        consumer.parser = try mox.multipart.StreamParser.init(ctx.gpa, boundary);
+    }
+    _ = upload.initialized.fetchAdd(1, .release);
+    return consumer;
+}
+
+fn uploadBody(
+    ctx: *mox.server.Context,
+    ptr: ?*anyopaque,
+    bytes: []const u8,
+    final: bool,
+) !void {
+    const consumer: *UploadState = @ptrCast(@alignCast(ptr.?));
+    if (std.mem.eql(u8, ctx.route_path.?, "/abort/:id")) return error.UploadRejected;
+    if (consumer.parser) |*parser| {
+        try parser.feed(bytes, final, consumer, UploadState.part);
+    } else {
+        consumer.add(bytes);
+    }
+    if (final) _ = consumer.upload.finals.fetchAdd(1, .release);
+}
+
+fn uploadDeinit(_: *mox.server.Context, ptr: ?*anyopaque) void {
+    const consumer: *UploadState = @ptrCast(@alignCast(ptr.?));
+    if (consumer.parser) |*parser| parser.deinit();
+    _ = consumer.upload.deinitialized.fetchAdd(1, .release);
+}
+
+fn verifyUpload(ctx: *mox.server.Context, token: []const u8) !bool {
+    const upload = try uploadSlot(ctx);
+    _ = upload.guard_calls.fetchAdd(1, .release);
+    if (mox.io.sync.Thread.currentId() != state(ctx).loop_thread_id) {
+        return error.GuardRanOffLoopThread;
+    }
+    if (std.mem.eql(u8, token, "unavailable")) return error.VerifierUnavailable;
+    return std.mem.eql(u8, token, "upload-token");
+}
+
+fn uploadError(ctx: *mox.server.Context, err: anyerror) mox.response.Response {
+    if (err == error.VerifierUnavailable) {
+        const upload = uploadSlot(ctx) catch return .{ .status = .internal_server_error };
+        _ = upload.error_calls.fetchAdd(1, .release);
+        return .{ .status = .service_unavailable, .body = "auth unavailable\n" };
+    }
+    return .{ .status = .internal_server_error, .body = "internal error\n" };
+}
+
+fn authUploadStatus(ctx: *mox.server.Context) !mox.response.Response {
+    const upload = try uploadSlot(ctx);
+    return .{ .body = try std.fmt.allocPrint(ctx.gpa, "{d} {d} {d} {d} {d} {d} {d}\n", .{
+        upload.initialized.load(.acquire),
+        upload.deinitialized.load(.acquire),
+        upload.finals.load(.acquire),
+        upload.bytes.load(.acquire),
+        upload.handlers.load(.acquire),
+        upload.guard_calls.load(.acquire),
+        upload.error_calls.load(.acquire),
+    }) };
+}
+
+fn uploadStatus(ctx: *mox.server.Context) !mox.response.Response {
+    const upload = try uploadSlot(ctx);
+    return .{ .body = try std.fmt.allocPrint(ctx.gpa, "{d} {d} {d} {d} {d} {d} {d}\n", .{
+        upload.initialized.load(.acquire),
+        upload.deinitialized.load(.acquire),
+        upload.finals.load(.acquire),
+        upload.bytes.load(.acquire),
+        upload.sum.load(.acquire),
+        upload.parts.load(.acquire),
+        upload.multipart_complete.load(.acquire),
+    }) };
+}
+
+fn uploadDone(ctx: *mox.server.Context) !mox.response.Response {
+    const upload = try uploadSlot(ctx);
+    _ = upload.handlers.fetchAdd(1, .release);
+    if (!ctx.request.body_complete or ctx.body.len != 0) return error.CachedStreamingBody;
+    if (upload.finals.load(.acquire) != 1) return error.InvalidFinalCount;
+    return .{ .body = "uploaded\n" };
+}
+
 fn large(ctx: *mox.server.Context) !mox.response.Response {
     const body = try ctx.gpa.alloc(u8, 4 * 1024 * 1024);
     for (body, 0..) |*byte, i| byte.* = @intCast(i % 251);
@@ -61,6 +191,7 @@ const StreamState = struct {
 const Application = struct {
     server: State,
     stream_closes: std.atomic.Value(usize) = .init(0),
+    uploads: [32]Upload = @splat(.{}),
 };
 
 fn application(ctx: *mox.server.Context) *Application {
@@ -145,6 +276,41 @@ pub fn main(init: std.process.Init) !void {
     const routes = [_]mox.router.Route{
         .{ .method = .GET, .path = "/", .handler = index },
         .{ .method = .POST, .path = "/echo", .handler = echo },
+        .{ .method = .GET, .path = "/upload-state/:id", .handler = uploadStatus },
+        .{ .method = .GET, .path = "/auth-upload-state/:id", .handler = authUploadStatus },
+        .{
+            .method = .POST,
+            .path = "/auth-upload/:id",
+            .before_body = mox.middleware.bearerGuard(verifyUpload),
+            .handler = uploadDone,
+            .on_body = uploadBody,
+            .body_stream_init = uploadInit,
+            .body_stream_deinit = uploadDeinit,
+        },
+        .{
+            .method = .POST,
+            .path = "/upload/:id",
+            .handler = uploadDone,
+            .on_body = uploadBody,
+            .body_stream_init = uploadInit,
+            .body_stream_deinit = uploadDeinit,
+        },
+        .{
+            .method = .POST,
+            .path = "/multipart/:id",
+            .handler = uploadDone,
+            .on_body = uploadBody,
+            .body_stream_init = uploadInit,
+            .body_stream_deinit = uploadDeinit,
+        },
+        .{
+            .method = .POST,
+            .path = "/abort/:id",
+            .handler = uploadDone,
+            .on_body = uploadBody,
+            .body_stream_init = uploadInit,
+            .body_stream_deinit = uploadDeinit,
+        },
         .{ .method = .GET, .path = "/large", .handler = large },
         .{ .method = .GET, .path = "/file", .handler = disk },
         .{ .method = .GET, .path = "/stream", .handler = stream },
@@ -165,6 +331,7 @@ pub fn main(init: std.process.Init) !void {
         .ready = ready,
         .control = &app.server.control,
         .application_state = &app.server,
+        .error_handler = uploadError,
         .blocking_handlers = true,
         .executor = .{ .threads = 2 },
         .shutdown_timeout_ms = 250,

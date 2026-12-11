@@ -24,6 +24,8 @@ pub fn cache(comptime max_age_seconds: u32) Middleware {
             return struct {
                 fn handle(ctx: *Context) !Response {
                     var resp = try next(ctx);
+                    // Until the response is returned, post-handler failures own stream cleanup.
+                    errdefer @import("headers.zig").closeFailedStream(resp);
                     const code = @backingInt(resp.status);
                     if (code >= 200 and code < 300) {
                         resp.headers = try appendHeaders(ctx.gpa, resp.headers, &.{.{

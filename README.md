@@ -44,7 +44,7 @@ restarting clears them. Deploy behind a TLS-terminating proxy for HTTPS.
 
 ## Runtime
 
-The [I/O core](io-core/README.md) supplies the native TCP loops: epoll on Linux, IOCP on
+The [I/O core](io-core/README.md) supplies the native TCP loops: io_uring on Linux, IOCP on
 Windows, and kqueue on macOS/FreeBSD. The HTTP transport adapter uses its `IoRuntime`
 for accept, active connections, reads, writes and deadlines. A bounded executor handles
 blocking application callbacks and disk work. Complete sends track partial writes, and
@@ -60,6 +60,14 @@ DNS and TLS are outside the native TCP runtime.
 Use the namespaces `mox.server`, `mox.router`, `mox.response`, `mox.middleware`,
 `mox.template`, `mox.multipart`, `mox.websocket`, `mox.sse`, `mox.observability` and `mox.http`.
 See the [examples](examples) and [server configuration](src/server/config.zig).
+
+The [feature and verification map](docs/features.md) documents the supported HTTP/1.1 surface
+and its tests. Request helpers include typed JSON, decoded query/form fields and cookies;
+responses support typed JSON and runtime redirects. `Route.on_body` accepts both Content-Length
+and chunked uploads, including streaming multipart parsing, without retaining the whole body.
+Use `Route.before_body` for authentication before upload initialization or consumption; the
+built-in `bearerGuard(verify)` rejects unauthorized requests before body callbacks run.
+Handler middleware wraps the completed request and does not authorize earlier upload side effects.
 
 Set `blocking_handlers` to run handlers on the bounded executor. Configure connection,
 in-flight request, body, output queue and memory limits in `mox.server.Config`. Pass owned
@@ -91,13 +99,15 @@ python tests/http/smoke.py zig-out/bin/mox-http-smoke
 On Windows, append `.exe` to the executable path.
 
 From `io-core/`, run `zig build test -Doptimize=ReleaseSafe` for the core's unit and native-loop
-suite. Optional performance tooling and its pinned Tokio reference are documented in
-[the benchmark guide](io-core/bench/README.md).
+suite. HTTP performance comparisons against pinned axum and fasthttp versions run only in
+GitHub Actions; see the [benchmark guide](bench/http/README.md) for workloads, CPU isolation,
+raw artifacts and acceptance criteria.
 
 CI uses one job each on Linux, Windows and macOS, with the same Zig version and ReleaseSafe
 configuration for the HTTP framework and I/O core. Each job also runs the HTTP protocol
-regression client; Linux also checks formatting across the repository. Benchmarks, sanitizers
-and additional cross-compilation remain optional local checks.
+regression client; Linux also checks formatting across the repository. A separate manually
+triggered performance workflow executes the comparison suite. Sanitizers and cross-compilation
+are additional verification tools; performance measurements are restricted to GitHub Actions.
 FreeBSD still requires validation on a native runner.
 
 ## License

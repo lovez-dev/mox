@@ -63,6 +63,8 @@ pub fn cors(comptime opts: CorsOptions) Middleware {
                     var resp: Response = if (preflight) .{ .status = .no_content } else try next(
                         ctx,
                     );
+                    // Until the response is returned, post-handler failures own stream cleanup.
+                    errdefer @import("headers.zig").closeFailedStream(resp);
                     if (origin_value.len == 0) {
                         return resp;
                     }

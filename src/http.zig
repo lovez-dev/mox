@@ -313,6 +313,95 @@ pub const max_chunk_line = 8 * 1024;
 /// Cumulative chunk-size/extension/trailer/CRLF overhead, independent of payload size.
 pub const max_chunk_metadata = 64 * 1024;
 
+/// Incremental, allocation-free decoder for streaming consumers. Feed only unconsumed
+/// wire bytes. Payload slices borrow the current input until the next receive/compaction;
+/// metadata is validated and discarded with fixed, body-independent storage.
+/// An error terminates the message: close the connection rather than retrying the input.
+pub const ChunkedStreamDecoder = struct {
+    const Phase = enum { size, data, data_cr, data_lf, trailers, done };
+    pub const Error = error{ MalformedChunkedBody, BodyTooLarge };
+    pub const Step = struct {
+        consumed: usize,
+        data: []const u8 = "",
+        done: bool = false,
+    };
+
+    phase: Phase = .size,
+    line: [max_chunk_line]u8 = undefined,
+    line_len: usize = 0,
+    line_cr: bool = false,
+    remaining: usize = 0,
+    total: usize = 0,
+    metadata: usize = 0,
+
+    fn account(self: *ChunkedStreamDecoder) Error!void {
+        if (self.metadata == max_chunk_metadata) return error.MalformedChunkedBody;
+        self.metadata += 1;
+    }
+
+    /// Returns after one available payload segment or after exhausting metadata.
+    /// `done` is true only after the final trailer terminator has validated. Bytes
+    /// after `consumed` belong to the next message and must remain untouched.
+    /// Keep the same body limit across calls; zero permits only an empty body.
+    pub fn next(self: *ChunkedStreamDecoder, input: []const u8, limit: usize) Error!Step {
+        var pos: usize = 0;
+        while (pos < input.len) {
+            switch (self.phase) {
+                .size, .trailers => {
+                    const byte = input[pos];
+                    pos += 1;
+                    try self.account();
+                    if (self.line_cr) {
+                        if (byte != '\n') return error.MalformedChunkedBody;
+                        self.line_cr = false;
+                        const line = self.line[0..self.line_len];
+                        if (self.phase == .size) {
+                            const size = chunkSize(line) orelse return error.MalformedChunkedBody;
+                            if (self.total > limit or size > limit - self.total) {
+                                return error.BodyTooLarge;
+                            }
+                            self.total += size;
+                            self.remaining = size;
+                            self.phase = if (size == 0) .trailers else .data;
+                        } else if (line.len == 0) {
+                            self.phase = .done;
+                        } else {
+                            const header = field(line) orelse return error.MalformedChunkedBody;
+                            if (syntax.forbiddenTrailer(header.name, .request)) {
+                                return error.MalformedChunkedBody;
+                            }
+                        }
+                        self.line_len = 0;
+                    } else if (byte == '\r') {
+                        self.line_cr = true;
+                    } else {
+                        if (byte == '\n' or self.line_len == max_chunk_line) {
+                            return error.MalformedChunkedBody;
+                        }
+                        self.line[self.line_len] = byte;
+                        self.line_len += 1;
+                    }
+                },
+                .data => {
+                    const length = @min(self.remaining, input.len - pos);
+                    self.remaining -= length;
+                    if (self.remaining == 0) self.phase = .data_cr;
+                    return .{ .consumed = pos + length, .data = input[pos..][0..length] };
+                },
+                .data_cr, .data_lf => {
+                    const expected: u8 = if (self.phase == .data_cr) '\r' else '\n';
+                    if (input[pos] != expected) return error.MalformedChunkedBody;
+                    try self.account();
+                    pos += 1;
+                    self.phase = if (self.phase == .data_cr) .data_lf else .size;
+                },
+                .done => break,
+            }
+        }
+        return .{ .consumed = pos, .done = self.phase == .done };
+    }
+};
+
 /// Append-only input may move on reallocation, but must retain preceding bytes.
 /// Completed chunks are scanned once across recv calls. No input memory is owned here.
 pub const ChunkedDecoder = struct {
@@ -1123,6 +1212,93 @@ fn fuzzHttp(_: void, smith: *std.testing.Smith) !void {
     var buffer: [4096]u8 = undefined;
     try checkFuzzInput({}, buffer[0..smith.slice(&buffer)]);
 }
+
+test "streaming chunks accept every fragment boundary and preserve pipelined bytes" {
+    const body = "3;foo=\"a;b\"\r\na\x00b\r\n2\r\ncd\r\n0\r\nX-Digest: yes\r\n\r\n";
+    const wire = body ++ "GET /next HTTP/1.1\r\n\r\n";
+    for (1..wire.len + 1) |fragment| {
+        var decoder: ChunkedStreamDecoder = .{};
+        var decoded: std.ArrayListUnmanaged(u8) = .empty;
+        defer decoded.deinit(std.testing.allocator);
+        var offset: usize = 0;
+        var done = false;
+        while (offset < wire.len and !done) {
+            const end = @min(wire.len, offset + fragment);
+            const step = try decoder.next(wire[offset..end], 5);
+            try std.testing.expect(step.consumed != 0 or step.done);
+            try decoded.appendSlice(std.testing.allocator, step.data);
+            offset += step.consumed;
+            done = step.done;
+        }
+        try std.testing.expect(done);
+        try std.testing.expectEqual(body.len, offset);
+        try std.testing.expectEqualStrings("a\x00bcd", decoded.items);
+    }
+}
+
+test "streaming chunks bound metadata and reject malformed framing before final" {
+    const malformed = [_][]const u8{
+        "1\na\r\n0\r\n\r\n",    "1\rxa",                         "1\r\naX",                        "1\r\na\rx",
+        "z\r\n",                "1;bad=\"unterminated\r\na\r\n", "0\r\nContent-Length: 1\r\n\r\n", "0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "0\r\n Bad: x\r\n\r\n", "0\r\nX-Bad: a\x00b\r\n\r\n",    "fffffffffffffffff\r\n",
+    };
+    for (malformed) |wire| {
+        var decoder: ChunkedStreamDecoder = .{};
+        var offset: usize = 0;
+        var rejected = false;
+        while (offset < wire.len) {
+            const step = decoder.next(wire[offset..][0..1], 64) catch |err| {
+                try std.testing.expectEqual(error.MalformedChunkedBody, err);
+                rejected = true;
+                break;
+            };
+            try std.testing.expect(!step.done);
+            offset += step.consumed;
+        }
+        try std.testing.expect(rejected);
+    }
+
+    var long_line: ChunkedStreamDecoder = .{};
+    const byte = "f";
+    for (0..max_chunk_line) |_| _ = try long_line.next(byte, 64);
+    try std.testing.expectError(error.MalformedChunkedBody, long_line.next(byte, 64));
+
+    var metadata: ChunkedStreamDecoder = .{};
+    while (metadata.metadata + 5 <= max_chunk_metadata) {
+        var offset: usize = 0;
+        const chunk = "1\r\na\r\n";
+        while (offset < chunk.len) {
+            const step = try metadata.next(chunk[offset..], std.math.maxInt(usize));
+            offset += step.consumed;
+        }
+    }
+    try std.testing.expectError(error.MalformedChunkedBody, metadata.next("0\r\n\r\n", std.math.maxInt(usize)));
+}
+
+test "streaming chunks apply cumulative payload limits and require final trailer CRLF" {
+    var decoder: ChunkedStreamDecoder = .{};
+    const first = try decoder.next("2\r\nab\r\n", 3);
+    try std.testing.expectEqualStrings("ab", first.data);
+    _ = try decoder.next("\r\n", 3);
+    try std.testing.expectError(error.BodyTooLarge, decoder.next("2\r\n", 3));
+
+    var empty: ChunkedStreamDecoder = .{};
+    try std.testing.expect((try empty.next("0\r\n\r\nNEXT", 0)).done);
+    var forbidden: ChunkedStreamDecoder = .{};
+    try std.testing.expectError(error.BodyTooLarge, forbidden.next("1\r\n", 0));
+    const incomplete = [_][]const u8{ "", "1\r", "1\r\na", "1\r\na\r", "0\r\n", "0\r\nX: a\r\n\r" };
+    for (incomplete) |wire| {
+        var truncated: ChunkedStreamDecoder = .{};
+        var offset: usize = 0;
+        while (offset < wire.len) {
+            const step = try truncated.next(wire[offset..], 8);
+            try std.testing.expect(!step.done);
+            offset += step.consumed;
+        }
+        try std.testing.expect(!(try truncated.next("", 8)).done);
+    }
+}
+
 test "fuzz HTTP and incremental chunk boundaries" {
     try std.testing.fuzz({}, fuzzHttp, .{ .corpus = &.{
         "GET / HTTP/1.1\r\nHost: x\r\n\r\n",

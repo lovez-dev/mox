@@ -103,6 +103,32 @@ pub const Response = struct {
         };
     }
 
+    /// Serialize a typed value using caller-owned storage. With ctx.gpa the request
+    /// arena retains the result through asynchronous transmission. Do not free early.
+    pub fn json(gpa: std.mem.Allocator, value: anytype) !Response {
+        return withJson(try std.json.Stringify.valueAlloc(gpa, value, .{}));
+    }
+
+    /// Build a redirect to a runtime URL. Header storage and its value use gpa;
+    /// pass ctx.gpa so both outlive the handler and remain valid until transmission.
+    pub fn redirectTo(
+        gpa: std.mem.Allocator,
+        url: []const u8,
+        status: std.http.Status,
+    ) !Response {
+        const code = @backingInt(status);
+        if (code < 300 or code > 399 or status == .not_modified or url.len == 0) {
+            return error.InvalidRedirect;
+        }
+        for (url) |byte| {
+            if (byte <= 0x20 or byte == 0x7f) return error.InvalidRedirect;
+        }
+        const headers = try gpa.alloc(Header, 1);
+        errdefer gpa.free(headers);
+        headers[0] = .{ .name = "location", .value = try gpa.dupe(u8, url) };
+        return .{ .status = status, .headers = headers };
+    }
+
     /// Redirect to a compile-time URL. The static header array outlives transmission.
     /// For a runtime URL, allocate both header storage and its value with ctx.gpa.
     /// Never return headers backed by a handler's stack array: they would dangle after return.
@@ -307,6 +333,30 @@ pub fn setCookieHeader(
         try buf.appendSlice(gpa, age_str);
     }
     return .{ .name = "set-cookie", .value = try buf.toOwnedSlice(gpa) };
+}
+
+test "typed JSON response retains escaped values in caller storage" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const response = try Response.json(arena.allocator(), .{ .name = "a\"b\n", .count = 3 });
+    try std.testing.expectEqualStrings("application/json; charset=utf-8", response.content_type);
+    try std.testing.expectEqualStrings("{\"name\":\"a\\\"b\\n\",\"count\":3}", response.body);
+}
+
+test "runtime redirects own header storage and reject header injection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var target = [_]u8{ '/', 'n', 'e', 'x', 't' };
+    const response = try Response.redirectTo(arena.allocator(), &target, .see_other);
+    @memset(&target, 'x');
+    try std.testing.expectEqual(.see_other, response.status);
+    try std.testing.expectEqualStrings("location", response.headers[0].name);
+    try std.testing.expectEqualStrings("/next", response.headers[0].value);
+    for ([_][]const u8{ "", "/next\r\nX-Test: injected", "/with space", "/bad\x00" }) |url| {
+        try std.testing.expectError(error.InvalidRedirect, Response.redirectTo(arena.allocator(), url, .found));
+    }
+    try std.testing.expectError(error.InvalidRedirect, Response.redirectTo(arena.allocator(), "/", .ok));
+    try std.testing.expectError(error.InvalidRedirect, Response.redirectTo(arena.allocator(), "/", .not_modified));
 }
 
 test "Response.withJson sets application/json content_type" {

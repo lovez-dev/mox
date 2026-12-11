@@ -424,11 +424,21 @@ const Server = struct {
                     );
                     if (c.request_state.entry) |entry| {
                         c.request_state.observation.identify(req.method, entry.path);
-                        if (entry.on_body != null) {
-                            if (req.chunked) {
-                                try c.fail(.not_implemented);
+                        if (entry.before_body) |callback| {
+                            var ctx = c.context();
+                            const rejection = callback(&ctx) catch |err| {
+                                c.request_state.keep_alive = false;
+                                try c.respond(c.mapHandlerError(&ctx, err));
+                                return false;
+                            };
+                            if (rejection) |response| {
+                                // Unread body bytes cannot be reused as another request.
+                                c.request_state.keep_alive = false;
+                                try c.respond(response);
                                 return false;
                             }
+                        }
+                        if (entry.on_body != null) {
                             var ctx = c.context();
                             c.request_state.body_state = if (entry.body_stream_init) |callback|
                                 try callback(&ctx)
@@ -445,11 +455,14 @@ const Server = struct {
         fn readBody(c: *Connection) !bool {
             const req = &c.request_state.request.?;
             if (c.request_state.body_initialized) {
+                if (c.request_state.body_stream_complete) return true;
+                if (req.chunked) return c.readChunkedStream();
                 const size = @min(
                     c.transport.input.items.len,
                     req.body_expected - c.request_state.body_received,
                 );
                 const final = c.request_state.body_received + size == req.body_expected;
+                // Empty Content-Length bodies still require their one final callback.
                 if (size != 0 or final) {
                     var ctx = c.context();
                     c.request_state.entry.?.on_body.?(
@@ -469,6 +482,7 @@ const Server = struct {
                     try c.receive();
                     return false;
                 }
+                c.request_state.body_stream_complete = true;
                 req.body = "";
                 req.body_complete = true;
             } else if (req.chunked) {
@@ -514,6 +528,53 @@ const Server = struct {
                 c.request_state.consumed = req.body_expected;
             }
             return true;
+        }
+
+        fn readChunkedStream(c: *Connection) !bool {
+            const limit = if (c.server.config.max_body_size == 0)
+                std.math.maxInt(usize)
+            else
+                c.server.config.max_body_size;
+            var consumed: usize = 0;
+            while (true) {
+                const step = c.request_state.chunk_stream_decoder.next(
+                    c.transport.input.items[consumed..],
+                    limit,
+                ) catch |err| {
+                    c.recordError(err);
+                    try c.fail(if (err == error.BodyTooLarge) .payload_too_large else .bad_request);
+                    return false;
+                };
+                consumed += step.consumed;
+                if (step.data.len != 0 or step.done) {
+                    var ctx = c.context();
+                    c.request_state.entry.?.on_body.?(
+                        &ctx,
+                        c.request_state.body_state,
+                        step.data,
+                        step.done,
+                    ) catch |err| {
+                        c.recordError(err);
+                        try c.fail(.bad_request);
+                        return false;
+                    };
+                    c.request_state.body_received += step.data.len;
+                }
+                if (step.done) {
+                    c.removeInput(consumed);
+                    c.request_state.request.?.body = "";
+                    c.request_state.request.?.body_complete = true;
+                    c.request_state.body_stream_complete = true;
+                    return true;
+                }
+                if (consumed == c.transport.input.items.len) {
+                    // All wire bytes were consumed. Retain only decoder metadata;
+                    // the next receive cannot grow a cached copy of the upload.
+                    c.removeInput(consumed);
+                    try c.receive();
+                    return false;
+                }
+            }
         }
 
         fn runHandler(ptr: ?*anyopaque, _: usize) io.Error!usize {
@@ -1618,6 +1679,106 @@ test "proxy observation skips informational status heads" {
         @as(u16, 201),
         finalProxyStatus("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\ncontent-length: 0\r\n\r\n"),
     );
+}
+
+test "streaming uploads release wire storage and keep one deadline and lifecycle" {
+    const Probe = struct {
+        inits: usize = 0,
+        deinits: usize = 0,
+        finals: usize = 0,
+        bytes: usize = 0,
+        guards: usize = 0,
+
+        fn guard(ctx: *context_types.Context) !?response_types.Response {
+            const self: *@This() = @ptrCast(@alignCast(ctx.application_state.?));
+            self.guards += 1;
+            return null;
+        }
+
+        fn init(ctx: *context_types.Context) !?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(ctx.application_state.?));
+            self.inits += 1;
+            return self;
+        }
+
+        fn body(_: *context_types.Context, ptr: ?*anyopaque, data: []const u8, final: bool) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.bytes += data.len;
+            if (final) self.finals += 1;
+        }
+
+        fn deinit(_: *context_types.Context, ptr: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.deinits += 1;
+        }
+
+        fn handle(_: *context_types.Context) !response_types.Response {
+            return .{};
+        }
+    };
+    var probe: Probe = .{};
+    const routes = [_]routing.Route{.{
+        .method = .POST,
+        .path = "/upload",
+        .handler = Probe.handle,
+        .before_body = Probe.guard,
+        .on_body = Probe.body,
+        .body_stream_init = Probe.init,
+        .body_stream_deinit = Probe.deinit,
+    }};
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &routes,
+        .application_state = &probe,
+        .executor = .disabled,
+        .max_connections = 1,
+        .max_body_size = 1024 * 1024,
+        .request_timeout_ms = 50,
+    });
+    defer server.deinit();
+    var connection: Server.Connection = .{
+        .server = &server,
+        // Receives are deliberately parked; feed each fragment through the actual
+        // request path without needing a native peer or resetting request time.
+        .transport = .{ .handle = null, .receiving = true },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
+    };
+    defer connection.request_state.arena.deinit();
+    defer connection.transport.input.deinit(connection.allocator());
+    defer connection.finishObservation(false);
+    defer connection.releaseRequest(.cancelled);
+    try connection.transport.input.appendSlice(
+        connection.allocator(),
+        "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n100000\r\n",
+    );
+    try std.testing.expect(try connection.readHead());
+    const deadline = connection.options().deadline;
+    try std.testing.expect(deadline != null);
+    try std.testing.expect(!try connection.readBody());
+    const payload: [1024]u8 = @splat('a');
+    for (0..1024) |_| {
+        try connection.transport.input.appendSlice(connection.allocator(), &payload);
+        try std.testing.expect(!try connection.readBody());
+        try std.testing.expectEqual(@as(usize, 0), connection.transport.input.items.len);
+        try std.testing.expect(connection.transport.input.capacity <= 2048);
+        try std.testing.expectEqual(deadline, connection.options().deadline);
+    }
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), probe.bytes);
+    try std.testing.expectEqual(@as(usize, 0), probe.finals);
+    try connection.transport.input.appendSlice(connection.allocator(), "\r\n0\r\nX: ok\r\n\r\nNEXT");
+    try std.testing.expect(try connection.readBody());
+    // Re-entering body processing cannot deliver a second final notification.
+    try std.testing.expect(try connection.readBody());
+    try std.testing.expectEqualStrings("NEXT", connection.transport.input.items);
+    try std.testing.expectEqual(@as(usize, 1), probe.inits);
+    try std.testing.expectEqual(@as(usize, 1), probe.guards);
+    try std.testing.expectEqual(@as(usize, 1), probe.finals);
+    try std.testing.expectEqual(@as(usize, 0), probe.deinits);
+    connection.releaseRequest(.complete);
+    connection.releaseRequest(.cancelled);
+    try std.testing.expectEqual(@as(usize, 1), probe.deinits);
 }
 
 test "chunked body allocation failure returns 503 and size rejection returns 413" {
