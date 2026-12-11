@@ -17,15 +17,14 @@ const module_source =
     \\
 ;
 
-pub fn main() void {
-    run() catch |err| std.process.fatal("mox-io-embed: {}", .{err});
+pub fn main(init: std.process.Init) void {
+    run(init) catch |err| std.process.fatal("mox-io-embed: {t}", .{err});
 }
 
-fn run() !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const args = try std.process.argsAlloc(allocator);
+fn run(init: std.process.Init) !void {
+    const allocator = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(allocator);
     var input: ?[]const u8 = null;
     var output: ?[]const u8 = null;
     var module = false;
@@ -34,7 +33,7 @@ fn run() !void {
     while (index < args.len) : (index += 1) {
         const arg = args[index];
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try std.io.getStdOut().writeAll(usage);
+            try std.Io.File.stdout().writeStreamingAll(io, usage);
             return;
         } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--module")) {
             if (output != null or index + 1 == args.len) {
@@ -62,42 +61,53 @@ fn run() !void {
         }
     }
     if (input == null or output == null) {
-        try std.io.getStdErr().writeAll(usage);
+        try std.Io.File.stderr().writeStreamingAll(io, usage);
         return error.InvalidArguments;
     }
 
-    const cwd = std.fs.cwd();
-    var directory = try cwd.openDir(input.?, .{ .iterate = true, .no_follow = true });
-    defer directory.close();
+    const cwd = std.Io.Dir.cwd();
+    var directory = try cwd.openDir(io, input.?, .{ .iterate = true, .follow_symlinks = false });
+    defer directory.close(io);
     // Avoid including a previous output image in the next build.
     const destination_path = try output_path.resolve(
         allocator,
+        io,
         cwd,
         directory,
         input.?,
         output.?,
         if (module) .module else .image,
     );
-    var plan = try Pack.init(std.heap.page_allocator, directory, options);
+    var plan = try Pack.init(init.gpa, io, directory, options);
     defer plan.deinit();
     if (module) {
-        var destination = try cwd.makeOpenPath(destination_path, .{});
-        defer destination.close();
-        try writeImage(plan, directory, destination, "assets.lzfs");
-        var source = try destination.atomicFile("root.zig", .{});
-        defer source.deinit();
-        try source.file.writeAll(module_source);
-        try source.finish();
+        var destination = try cwd.createDirPathOpen(io, destination_path, .{});
+        defer destination.close(io);
+        try writeImage(io, plan, directory, destination, "assets.lzfs");
+        var source = try destination.createFileAtomic(io, "root.zig", .{ .replace = true });
+        defer source.deinit(io);
+        try source.file.writeStreamingAll(io, module_source);
+        try source.replace(io);
     } else {
-        try writeImage(plan, directory, cwd, destination_path);
+        try writeImage(io, plan, directory, cwd, destination_path);
     }
 }
 
-fn writeImage(plan: Pack, directory: std.fs.Dir, destination: std.fs.Dir, name: []const u8) !void {
-    var output = try destination.atomicFile(name, .{ .make_path = true });
-    defer output.deinit();
-    var writer = std.io.bufferedWriter(output.file.writer());
-    try plan.write(directory, writer.writer());
+fn writeImage(
+    io: std.Io,
+    plan: Pack,
+    directory: std.Io.Dir,
+    destination: std.Io.Dir,
+    name: []const u8,
+) !void {
+    var output = try destination.createFileAtomic(io, name, .{
+        .make_path = true,
+        .replace = true,
+    });
+    defer output.deinit(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var writer = output.file.writer(io, &buffer);
+    try plan.write(io, directory, &writer.interface);
     try writer.flush();
-    try output.finish();
+    try output.replace(io);
 }

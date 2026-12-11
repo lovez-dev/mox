@@ -115,7 +115,7 @@ pub fn metricsHandler(ctx: *context_types.Context) std.mem.Allocator.Error!respo
         .status = .service_unavailable,
         .body = "metrics disabled\n",
     };
-    const body = try std.json.stringifyAlloc(ctx.gpa, getMetrics(collector), .{});
+    const body = try std.json.Stringify.valueAlloc(ctx.gpa, getMetrics(collector), .{});
     return .{ .body = body, .content_type = "application/json" };
 }
 

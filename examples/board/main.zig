@@ -34,10 +34,8 @@ fn failure(_: *mox.server.Context, _: anyerror) mox.response.Response {
     };
 }
 
-pub fn main() !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const args = try std.process.argsAlloc(arena.allocator());
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len > 2) {
         return error.InvalidArguments;
     }

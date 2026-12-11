@@ -335,7 +335,7 @@ test "rateLimit rejects repeated proxy identities longer than 64 bytes" {
             return 1000;
         }
     };
-    const identity = "a" ** 65;
+    const identity = @as([65]u8, @splat('a'));
     var req: @import("../http.zig").Request = .{
         .method = .GET,
         .target = "/",
@@ -367,7 +367,7 @@ test "rateLimit rejects repeated proxy identities longer than 64 bytes" {
     try std.testing.expectEqual(std.http.Status.bad_request, (try app(&ctx)).status);
 
     // Rejected identities must not consume a bucket for their 64-byte prefix.
-    req.head = "GET / HTTP/1.1\r\nx-real-ip: " ++ "a" ** 64;
+    req.head = "GET / HTTP/1.1\r\nx-real-ip: " ++ @as([64]u8, @splat('a'));
     try std.testing.expectEqual(std.http.Status.ok, (try app(&ctx)).status);
     try std.testing.expectEqual(std.http.Status.too_many_requests, (try app(&ctx)).status);
 }
@@ -378,7 +378,7 @@ test "rateLimit preserves distinct proxy identities at the 64 byte boundary" {
             return 1000;
         }
     };
-    const prefix = "a" ** 63;
+    const prefix = @as([63]u8, @splat('a'));
     var req: @import("../http.zig").Request = .{
         .method = .GET,
         .target = "/",
@@ -419,7 +419,7 @@ test "rateLimit ignores oversized proxy identities when proxy headers are untrus
             return 1000;
         }
     };
-    const identity = "a" ** 65;
+    const identity = @as([65]u8, @splat('a'));
     const req: @import("../http.zig").Request = .{
         .method = .GET,
         .target = "/",

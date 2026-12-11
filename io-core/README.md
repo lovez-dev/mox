@@ -1,7 +1,8 @@
-# mox
+# mox I/O core
 
-mox is an experimental I/O library for applications that need explicit resource ownership and bounded
-concurrency. Its design targets Linux, macOS, and Windows.
+This package provides the native I/O runtime used by the [mox HTTP framework](../README.md).
+It also builds independently with Zig **0.17.1** for applications that need explicit resource
+ownership and bounded concurrency. Its design targets Linux, macOS, FreeBSD and Windows.
 
 The public API is unstable. Platform support and performance remain subject to implementation and
 validation; the project does not claim production readiness or parity with Tokio.
@@ -13,9 +14,9 @@ validation; the project does not claim production readiness or parity with Tokio
 - Caller-controlled allocation, buffer lifetimes, deadlines, and cancellation.
 - TCP, UDP, timers, and separate adapters for blocking work.
 
-These are design goals, not a declaration that every capability is available. HTTP, routing, and
-build-time resource embedding belong in separate libraries. An embedded read-only filesystem can
-later implement an appropriate file interface without becoming a dependency of the I/O runtime.
+These are design goals, not a declaration that every capability is available. HTTP, routing and
+build-time resource embedding are implemented in the framework above this package. An embedded
+read-only filesystem can implement a file interface without becoming a dependency of this runtime.
 
 ## Current native loop
 

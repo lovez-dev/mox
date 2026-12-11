@@ -1,4 +1,4 @@
-//! Library packaging, downstream embedding and verification targets.
+//! HTTP packaging and verification on the shared Zig 0.17 I/O core.
 
 const std = @import("std");
 const io_embed = @import("build/embed.zig");
@@ -6,12 +6,11 @@ const io_embed = @import("build/embed.zig");
 pub const EmbedOptions = io_embed.Options;
 pub const TemplateOptions = @import("build/templates.zig").Options;
 
-/// Compile application-controlled HTML with a concrete model for every entry.
 pub fn templates(b: *std.Build, options: TemplateOptions) *std.Build.Module {
     return @import("build/templates.zig").add(b, options);
 }
 
-/// Attach this module to a consumer and read its image with EmbeddedFs.
+/// Build an immutable directory image for a consumer of mox.io.fs.EmbeddedFs.
 pub fn embed(b: *std.Build, options: EmbedOptions) *std.Build.Module {
     const dependency = b.dependencyFromBuildZig(@This(), .{});
     return io_embed.addModule(dependency.builder, ioEmbedTool(dependency.builder), options);
@@ -20,236 +19,135 @@ pub fn embed(b: *std.Build, options: EmbedOptions) *std.Build.Module {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const io = b.addModule("mox_io", .{
-        .root_source_file = b.path("src/mox_io/mox_io.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkIoSystem(io, target.result.os.tag);
-    const mox = b.addModule("mox", .{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    mox.addImport("mox_io", io);
+    const mox = frameworkModule(b, target, optimize);
+    b.modules.put(b.allocator, b.dupe("mox"), mox) catch @panic("Out of memory");
+    const io = mox.import_table.get("mox_io").?;
+    b.modules.put(b.allocator, b.dupe("mox_io"), io) catch @panic("Out of memory");
 
-    const check = b.step("check", "Check formatting and compile the library, tests and examples");
+    const check = b.step("check", "Check formatting and compile HTTP tests and examples");
     b.default_step = check;
-    const check_extras = b.step("check-extras", "Compile advanced I/O examples");
     const fmt = b.addFmt(.{
-        .paths = &.{ "build.zig", "build.zig.zon", "build", "src", "tests", "examples", "tools" },
+        .paths = &.{
+            b.path("build.zig"), b.path("build.zig.zon"), b.path("build"),
+            b.path("src"),       b.path("examples"),      b.path("tools"),
+            b.path("tests"),
+        },
         .check = true,
     });
     check.dependOn(&fmt.step);
-    check_extras.dependOn(&fmt.step);
+    const test_step = b.step("test", "Run HTTP, template and application tests");
     const unit_tests = b.addTest(.{ .name = "mox-tests", .root_module = mox });
-    const test_step = b.step("test", "Run unit, I/O integration and template tests");
-    const template_negative = b.step(
-        "test-template-errors",
-        "Verify rejected template syntax, models and HTML contexts",
-    );
+    check.dependOn(&unit_tests.step);
+    test_step.dependOn(&runTests(b, unit_tests).step);
+    const compile_tests = b.step("test-compile", "Compile HTTP tests without running them");
+    compile_tests.dependOn(&unit_tests.step);
+    const transport_tests = b.addTest(.{ .name = "http-transport-tests", .root_module = io });
+    test_step.dependOn(&runTests(b, transport_tests).step);
+    compile_tests.dependOn(&transport_tests.step);
+    const helpers = b.addTest(.{
+        .name = "io-helper-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mox_io/helpers_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    test_step.dependOn(&runTests(b, helpers).step);
+    compile_tests.dependOn(&helpers.step);
+    const template_negative = b.step("test-template-errors", "Verify rejected template syntax and models");
     @import("build/template_tests.zig").add(b, mox, target, optimize, template_negative);
     test_step.dependOn(template_negative);
-    const run_unit = b.addRunArtifact(unit_tests);
-    run_unit.has_side_effects = true;
-    test_step.dependOn(&run_unit.step);
-    const io_tests = b.addTest(.{ .name = "mox-io-tests", .root_module = io });
-    const run_io_tests = b.addRunArtifact(io_tests);
-    run_io_tests.has_side_effects = true;
-    test_step.dependOn(&run_io_tests.step);
-    const embed_path_tests = b.addTest(.{
-        .name = "mox-io-embed-path-tests",
+
+    addExample(b, mox, target, optimize, check, "example", "run", "examples/basic.zig");
+    addExample(b, mox, target, optimize, check, "example-board", "run-board", "examples/board/main.zig");
+    const board_module = consumerModule(b, "examples/board/app.zig", mox, target, optimize);
+    const board_tests = b.addTest(.{ .name = "board-tests", .root_module = board_module });
+    check.dependOn(&board_tests.step);
+    test_step.dependOn(&runTests(b, board_tests).step);
+
+    const models = consumerModule(b, "examples/templates/models.zig", mox, target, optimize);
+    const views = templates(b, .{
+        .directory = b.path("examples/templates/views"),
+        .models = models,
+        .mox = mox,
+        .entries = &.{.{ .path = "home.html", .model = "Home" }},
+    });
+    const template_module = consumerModule(b, "examples/templates/main.zig", mox, target, optimize);
+    template_module.addImport("views", views);
+    template_module.addImport("view_models", models);
+    const template_example = b.addExecutable(.{ .name = "mox-templates", .root_module = template_module });
+    b.step("example-templates", "Build the template server").dependOn(
+        &b.addInstallArtifact(template_example, .{}).step,
+    );
+    check.dependOn(&template_example.step);
+
+    const path_tests = b.addTest(.{
+        .name = "embed-path-tests",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/io/output_path.zig"),
             .target = b.graph.host,
             .optimize = optimize,
         }),
     });
-    const run_embed_path_tests = b.addRunArtifact(embed_path_tests);
-    run_embed_path_tests.has_side_effects = true;
-    test_step.dependOn(&run_embed_path_tests.step);
-    // Separate semantic checks avoid linking cross-target test executables.
-    check.dependOn(&b.addTest(.{ .name = "check-mox-io-tests", .root_module = io }).step);
-    check.dependOn(&b.addTest(.{ .name = "check-mox-tests", .root_module = mox }).step);
-    @import("build/io_tests.zig").add(b, io, target, optimize, check, test_step);
-
-    const example = b.addExecutable(.{
-        .name = "mox-example",
-        .root_module = consumerModule(b, "examples/basic.zig", mox, target, optimize),
+    test_step.dependOn(&runTests(b, path_tests).step);
+    const file_tests = b.addTest(.{
+        .name = "embed-file-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/io/files.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
     });
-    const example_install = b.addInstallArtifact(example, .{});
-    b.step("example", "Build the example server").dependOn(&example_install.step);
-    const run_example = b.addRunArtifact(example);
-    run_example.setCwd(b.path("."));
-    b.step("run", "Run the example server").dependOn(&run_example.step);
-    const example_object = b.addObject(
-        .{ .name = "check-example", .root_module = example.root_module },
-    );
-    check.dependOn(&example_object.step);
-
-    const view_models = consumerModule(b, "examples/templates/models.zig", mox, target, optimize);
-    const views = templates(b, .{
-        .directory = b.path("examples/templates/views"),
-        .models = view_models,
-        .mox = mox,
-        .entries = &.{.{ .path = "home.html", .model = "Home" }},
+    test_step.dependOn(&runTests(b, file_tests).step);
+    compile_tests.dependOn(&board_tests.step);
+    const smoke = b.addExecutable(.{
+        .name = "mox-http-smoke",
+        .root_module = consumerModule(b, "tests/http/server.zig", mox, target, optimize),
     });
-    const template_example_module = consumerModule(
-        b,
-        "examples/templates/main.zig",
-        mox,
-        target,
-        optimize,
+    b.step("http-smoke-server", "Build the HTTP protocol regression server").dependOn(
+        &b.addInstallArtifact(smoke, .{}).step,
     );
-    template_example_module.addImport("views", views);
-    template_example_module.addImport("view_models", view_models);
-    const template_example = b.addExecutable(
-        .{ .name = "mox-templates", .root_module = template_example_module },
-    );
-    b.step(
-        "example-templates",
-        "Build the HTML template server",
-    ).dependOn(&b.addInstallArtifact(template_example, .{}).step);
-    check.dependOn(&b.addObject(.{
-        .name = "check-template-example",
-        .root_module = template_example_module,
-    }).step);
-
-    const board_module = consumerModule(b, "examples/board/main.zig", mox, target, optimize);
-    const board = b.addExecutable(.{ .name = "mox-board", .root_module = board_module });
-    b.step("example-board", "Build the in-memory task board").dependOn(
-        &b.addInstallArtifact(board, .{}).step,
-    );
-    const run_board = b.addRunArtifact(board);
-    if (b.args) |args| {
-        run_board.addArgs(args);
-    }
-    b.step("run-board", "Run the task board on loopback; optional port argument").dependOn(
-        &run_board.step,
-    );
-    check.dependOn(&b.addObject(.{ .name = "check-board", .root_module = board_module }).step);
-    const board_tests = b.addTest(.{
-        .name = "board-tests",
-        .root_module = consumerModule(b, "examples/board/app.zig", mox, target, optimize),
-    });
-    check.dependOn(
-        &b.addTest(.{ .name = "check-board-tests", .root_module = board_tests.root_module }).step,
-    );
-    const run_board_tests = b.addRunArtifact(board_tests);
-    run_board_tests.has_side_effects = true;
-    test_step.dependOn(&run_board_tests.step);
-
-    const io_fixtures = b.addWriteFiles();
-    _ = io_fixtures.add("out/.keep", "");
-    const io_examples = b.step("io-examples", "Run mox_io file, TCP and inbox examples");
-    for ([_][]const u8{ "framed_service", "pipeline", "runtime" }) |name| {
-        const program = b.addExecutable(.{
-            .name = b.fmt("mox-io-{s}", .{name}),
-            .root_module = ioRootModule(
-                b,
-                b.fmt("examples/io/{s}.zig", .{name}),
-                io,
-                target,
-                optimize,
-            ),
-        });
-        b.step(
-            b.fmt("io-{s}-build", .{name}),
-            b.fmt("Install the {s} mox_io consumer example", .{name}),
-        ).dependOn(&b.addInstallArtifact(program, .{}).step);
-        const run = b.addRunArtifact(program);
-        if (b.args) |args| {
-            run.addArgs(args);
-        }
-        b.step(
-            b.fmt("io-{s}", .{name}),
-            b.fmt("Run the {s} mox_io consumer example", .{name}),
-        ).dependOn(&run.step);
-        check_extras.dependOn(&b.addObject(.{
-            .name = b.fmt("check-io-{s}", .{name}),
-            .root_module = program.root_module,
-        }).step);
-    }
-
-    const io_programs = [_]struct { name: []const u8, source: []const u8 }{
-        .{ .name = "file", .source = "examples/io/file.zig" },
-        .{ .name = "tcp", .source = "examples/io/tcp.zig" },
-        .{ .name = "inbox", .source = "examples/io/inbox.zig" },
-    };
-    for (io_programs) |program| {
-        const module = ioRootModule(b, program.source, io, target, optimize);
-        module.sanitize_c = false;
-        module.stack_check = false;
-        module.stack_protector = false;
-        module.valgrind = false;
-        check_extras.dependOn(&b.addObject(.{
-            .name = b.fmt("check-io-{s}", .{program.name}),
-            .root_module = module,
-        }).step);
-        const exe = b.addExecutable(
-            .{
-                .name = b.fmt("mox-io-{s}", .{program.name}),
-                .root_module = module,
-            },
-        );
-        exe.bundle_compiler_rt = false;
-        exe.bundle_ubsan_rt = false;
-        if (target.result.os.tag == .windows) {
-            exe.entry = .{ .symbol_name = "mox_io_start" };
-        }
-        const run = b.addRunArtifact(exe);
-        run.has_side_effects = true;
-        run.setCwd(io_fixtures.getDirectory());
-        io_examples.dependOn(&run.step);
-    }
+    check.dependOn(&smoke.step);
 }
 
-fn ioRootModule(
+fn runTests(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
+    const run = b.addRunArtifact(tests);
+    run.has_side_effects = true;
+    return run;
+}
+
+fn frameworkModule(
     b: *std.Build,
-    source: []const u8,
-    io: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
-    return b.createModule(.{
-        .root_source_file = b.path(source),
+    const core = b.dependency("io_core", .{ .target = target, .optimize = optimize }).module("mox");
+    const io = b.createModule(.{
+        .root_source_file = b.path("src/mox_io/mox_io.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "mox_io", .module = io }},
+        .link_libc = true,
     });
+    io.addImport("io_core", core);
+    const mox = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    mox.addImport("mox_io", io);
+    return mox;
 }
 
 fn ioEmbedTool(b: *std.Build) *std.Build.Step.Compile {
-    const host_io = b.createModule(.{
-        .root_source_file = b.path("src/mox_io/mox_io.zig"),
+    const framework = frameworkModule(b, b.graph.host, .ReleaseSafe);
+    const tool = b.createModule(.{
+        .root_source_file = b.path("tools/io/embed.zig"),
         .target = b.graph.host,
         .optimize = .ReleaseSafe,
     });
-    const tool = b.addExecutable(.{
-        .name = "mox-io-embed",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/io/embed.zig"),
-            .target = b.graph.host,
-            .optimize = .ReleaseSafe,
-            .imports = &.{.{ .name = "mox_io", .module = host_io }},
-        }),
-    });
-    return tool;
-}
-
-fn linkIoSystem(module: *std.Build.Module, os: std.Target.Os.Tag) void {
-    switch (os) {
-        .windows => {
-            module.linkSystemLibrary("kernel32", .{});
-            module.linkSystemLibrary("ws2_32", .{});
-            module.linkSystemLibrary("ntdll", .{});
-        },
-        .linux, .macos, .freebsd => {
-            module.link_libc = true;
-            module.linkSystemLibrary("pthread", .{});
-        },
-        else => {},
-    }
+    tool.addImport("mox_io", framework.import_table.get("mox_io").?);
+    return b.addExecutable(.{ .name = "mox-io-embed", .root_module = tool });
 }
 
 fn consumerModule(
@@ -266,4 +164,25 @@ fn consumerModule(
     });
     module.addImport("mox", mox);
     return module;
+}
+
+fn addExample(
+    b: *std.Build,
+    mox: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    check: *std.Build.Step,
+    build_step: []const u8,
+    run_step: []const u8,
+    source: []const u8,
+) void {
+    const exe = b.addExecutable(.{
+        .name = if (std.mem.eql(u8, build_step, "example")) "mox-example" else "mox-board",
+        .root_module = consumerModule(b, source, mox, target, optimize),
+    });
+    b.step(build_step, "Build the HTTP example").dependOn(&b.addInstallArtifact(exe, .{}).step);
+    const run = b.addRunArtifact(exe);
+    run.addPassthruArgs();
+    b.step(run_step, "Run the HTTP example on loopback").dependOn(&run.step);
+    check.dependOn(&exe.step);
 }

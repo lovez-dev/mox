@@ -12,7 +12,7 @@ pub fn addModule(b: *std.Build, tool: *std.Build.Step.Compile, options: Options)
     const run = b.addRunArtifact(tool);
     run.addDirectoryArg(options.directory);
     trackTree(b, run, options) catch |err| std.process.fatal(
-        "cannot embed {}: {}",
+        "cannot embed {f}: {t}",
         .{ options.directory, err },
     );
     run.addArgs(&.{
@@ -29,24 +29,22 @@ pub fn addModule(b: *std.Build, tool: *std.Build.Step.Compile, options: Options)
 const Entry = struct { name: []const u8, directory: bool };
 
 const Frame = struct {
-    dir: std.fs.Dir,
-    iterator: std.fs.Dir.Iterator,
+    dir: std.Io.Dir,
+    iterator: std.Io.Dir.Iterator,
     prefix: []const u8,
     owned: bool,
 };
 
 fn trackTree(b: *std.Build, run: *std.Build.Step.Run, options: Options) !void {
     const allocator = b.allocator;
+    const io = b.graph.io;
     // Generated directories are immutable outputs, identified by their producer's cache key.
     if (options.directory == .generated) {
         return;
     }
-    _ = try run.step.addDirectoryWatchInput(options.directory);
-    var root = try std.fs.cwd().openDir(
-        options.directory.getPath(b),
-        .{ .iterate = true, .no_follow = true },
-    );
-    defer root.close();
+    b.dependOnDirectoryContents(options.directory);
+    const root = try openDirectory(b, options.directory);
+    defer root.close(io);
     var entries: std.ArrayListUnmanaged(Entry) = .empty;
     defer {
         for (entries.items) |entry| {
@@ -58,7 +56,7 @@ fn trackTree(b: *std.Build, run: *std.Build.Step.Run, options: Options) !void {
     defer {
         for (stack.items) |*frame| {
             if (frame.owned) {
-                frame.dir.close();
+                frame.dir.close(io);
             }
         }
         stack.deinit(allocator);
@@ -69,10 +67,10 @@ fn trackTree(b: *std.Build, run: *std.Build.Step.Run, options: Options) !void {
     );
     while (stack.items.len != 0) {
         const frame = &stack.items[stack.items.len - 1];
-        const item = try frame.iterator.next() orelse {
+        const item = try frame.iterator.next(io) orelse {
             var finished = stack.pop().?;
             if (finished.owned) {
-                finished.dir.close();
+                finished.dir.close(io);
             }
             continue;
         };
@@ -80,7 +78,7 @@ fn trackTree(b: *std.Build, run: *std.Build.Step.Run, options: Options) !void {
             return error.TooManyEntries;
         }
         const kind = if (item.kind == .unknown)
-            (try @import("../tools/io/files.zig").stat(frame.dir, item.name)).kind
+            (try @import("../tools/io/files.zig").stat(io, frame.dir, item.name)).kind
         else
             item.kind;
         if (kind != .file and kind != .directory) {
@@ -96,13 +94,16 @@ fn trackTree(b: *std.Build, run: *std.Build.Step.Run, options: Options) !void {
         };
         if (kind == .directory) {
             // Directory membership invalidates configuration, including empty directories.
-            _ = try run.step.addDirectoryWatchInput(options.directory.path(b, name));
-            var child = try frame.dir.openDir(item.name, .{ .iterate = true, .no_follow = true });
+            b.dependOnDirectoryContents(options.directory.path(b, name));
+            const child = try frame.dir.openDir(io, item.name, .{
+                .iterate = true,
+                .follow_symlinks = false,
+            });
             stack.append(
                 allocator,
                 .{ .dir = child, .iterator = child.iterate(), .prefix = name, .owned = true },
             ) catch |err| {
-                child.close();
+                child.close(io);
                 return err;
             };
         }
@@ -129,4 +130,39 @@ fn trackTree(b: *std.Build, run: *std.Build.Step.Run, options: Options) !void {
     }
     // Content changes track files directly; topology changes alter this small cache input.
     run.addFileInput(b.addWriteFiles().add("mox-io-embed-tree", manifest.items));
+}
+
+/// Open a source directory during configuration; generated paths are handled by their producer.
+pub fn openDirectory(b: *std.Build, directory: std.Build.LazyPath) !std.Io.Dir {
+    const io = b.graph.io;
+    const options: std.Io.Dir.OpenOptions = .{
+        .iterate = true,
+        .follow_symlinks = false,
+    };
+    return switch (directory) {
+        .src_path => |source| source.owner.root.openDir(
+            io,
+            if (source.sub_path.len == 0) "." else source.sub_path,
+            options,
+        ),
+        .dependency => |dependency| dependency.dependency.builder.root.openDir(
+            io,
+            if (dependency.sub_path.len == 0) "." else dependency.sub_path,
+            options,
+        ),
+        .cwd_relative => |path| std.Io.Dir.cwd().openDir(
+            io,
+            if (path.len == 0) "." else path,
+            options,
+        ),
+        .relative => |relative| switch (relative.base) {
+            .cwd => std.Io.Dir.cwd().openDir(
+                io,
+                if (relative.sub_path.len == 0) "." else relative.sub_path,
+                options,
+            ),
+            else => error.UnsupportedBuildDirectory,
+        },
+        .generated => error.GeneratedDirectoryUnavailableDuringConfiguration,
+    };
 }

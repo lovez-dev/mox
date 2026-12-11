@@ -26,7 +26,7 @@ pub const CloseMode = values.CloseMode;
 pub const Completion = values.Completion;
 
 /// Selection is resolved once during initialization; explicit backends never fall back.
-pub const Backend = enum { auto, iocp, epoll, uring, kqueue };
+pub const Backend = enum { auto, iocp, epoll, kqueue };
 
 pub const BackendInfo = struct {
     selected: Backend,
@@ -57,12 +57,6 @@ pub const Options = struct {
     operations: u32 = 1024,
     resources: u32 = 256,
     events: u32 = 64,
-    inbox: u32 = 256,
     executor: ExecutorSelection = .disabled,
     path_capacity: u32 = 4096,
-
-    /// io_uring only: register resource descriptors; unsupported kernels fall back.
-    /// Fixed registration adds a kernel reference per attached descriptor and a bounded
-    /// table; detach must remove that reference after all borrowers retire.
-    uring_fixed_files: bool = false,
 };

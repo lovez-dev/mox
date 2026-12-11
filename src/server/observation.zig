@@ -1,6 +1,7 @@
 //! Request-scoped observations with bounded, callback-scoped paths.
 
 const std = @import("std");
+const log_writer = @import("../log_writer.zig");
 const diagnostics = @import("../diagnostics.zig");
 const config_types = @import("config.zig");
 const metrics = @import("metrics.zig");
@@ -61,21 +62,21 @@ pub const Observation = struct {
 /// Optional Config.on_request_complete sink. JSON escaping prevents log injection.
 /// No headers, query strings, or bodies are logged. stdout output is synchronous.
 pub fn jsonAccessLog(event: config_types.RequestEvent) void {
-    var buffer: [4096]u8 = undefined;
-    var output = std.io.fixedBufferStream(&buffer);
-    writeAccessLog(output.writer(), event) catch |err| {
+    var buffer: [4097]u8 = undefined;
+    var output = std.Io.Writer.fixed(buffer[0..4096]);
+    writeAccessLog(&output, event) catch |err| {
         diagnostics.emit(.{ .event = .http_log_failed, .error_name = @errorName(err) });
         return;
     };
-    diagnostics.writeLine(output.getWritten()) catch |err| {
+    log_writer.writeLine(&buffer, output.end) catch |err| {
         diagnostics.emit(.{ .event = .http_log_failed, .error_name = @errorName(err) });
     };
 }
 
-fn writeAccessLog(writer: anytype, event: config_types.RequestEvent) !void {
+fn writeAccessLog(writer: *std.Io.Writer, event: config_types.RequestEvent) !void {
     var time: [24]u8 = undefined;
-    try std.json.stringify(.{
-        .time = diagnostics.formatTime(&time, std.time.milliTimestamp()),
+    try log_writer.json(.{
+        .time = diagnostics.formatTime(&time, @import("mox_io").wallTimeMs()),
         .msg = if (event.completed) "HTTP request completed" else "HTTP request interrupted",
         .@"error" = if (event.error_name) |name| .{ .code = name, .message = name } else null,
         .level = if (!event.completed or event.error_name != null or event.status >= 500)
@@ -146,13 +147,13 @@ test "access logs include structured metadata and preserve escaped request field
         .error_name = null,
     };
     var buffer: [4096]u8 = undefined;
-    var output = std.io.fixedBufferStream(&buffer);
-    try writeAccessLog(output.writer(), event);
+    var output = std.Io.Writer.fixed(&buffer);
+    try writeAccessLog(&output, event);
 
     const parsed = try std.json.parseFromSlice(
         std.json.Value,
         std.testing.allocator,
-        output.getWritten(),
+        output.buffered(),
         .{},
     );
     defer parsed.deinit();
@@ -180,13 +181,13 @@ test "access log failures carry severity and short writers return an error" {
         .error_name = "Interrupted",
     };
     var buffer: [4096]u8 = undefined;
-    var output = std.io.fixedBufferStream(&buffer);
-    try writeAccessLog(output.writer(), event);
+    var output = std.Io.Writer.fixed(&buffer);
+    try writeAccessLog(&output, event);
 
     const parsed = try std.json.parseFromSlice(
         std.json.Value,
         std.testing.allocator,
-        output.getWritten(),
+        output.buffered(),
         .{},
     );
     defer parsed.deinit();
@@ -197,6 +198,6 @@ test "access log failures carry severity and short writers return an error" {
     );
 
     var short_buffer: [8]u8 = undefined;
-    var short_output = std.io.fixedBufferStream(&short_buffer);
-    try std.testing.expectError(error.NoSpaceLeft, writeAccessLog(short_output.writer(), event));
+    var short_output = std.Io.Writer.fixed(&short_buffer);
+    try std.testing.expectError(error.NoSpaceLeft, writeAccessLog(&short_output, event));
 }

@@ -12,11 +12,28 @@ pub const IpAddress = union(enum) {
 
     /// Parse a numeric address, including a numeric IPv6 scope. No DNS lookup occurs.
     pub fn parse(text: []const u8) Error!IpAddress {
-        const native = std.net.Address.parseIp(text, 0) catch return error.InvalidAddress;
-        if (native.any.family == std.posix.AF.INET) {
-            return .{ .ipv4 = @bitCast(native.in.sa.addr) };
-        }
-        return .{ .ipv6 = .{ .bytes = native.in6.sa.addr, .scope_id = native.in6.sa.scope_id } };
+        // Numeric scope IDs need no interface-name lookup or I/O context.
+        const scope_at = std.mem.findScalar(u8, text, '%');
+        const host = if (scope_at) |index| text[0..index] else text;
+        const native = std.Io.net.IpAddress.parse(host, 0) catch return error.InvalidAddress;
+        return switch (native) {
+            .ip4 => |value| if (scope_at != null)
+                error.InvalidAddress
+            else
+                .{ .ipv4 = value.bytes },
+            .ip6 => |value| .{ .ipv6 = .{
+                .bytes = value.bytes,
+                .scope_id = if (scope_at) |index| scope: {
+                    const digits = text[index + 1 ..];
+                    if (digits.len == 0) return error.InvalidAddress;
+                    for (digits) |digit| {
+                        if (digit < '0' or digit > '9') return error.InvalidAddress;
+                    }
+                    break :scope std.fmt.parseInt(u32, digits, 10) catch
+                        return error.InvalidAddress;
+                } else 0,
+            } },
+        };
     }
 
     pub fn family(self: IpAddress) FamilyTag {
@@ -26,29 +43,18 @@ pub const IpAddress = union(enum) {
         };
     }
 
-    pub fn format(
-        self: IpAddress,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        if (fmt.len != 0) {
-            std.fmt.invalidFmtError(fmt, self);
-        }
-        _ = options;
+    pub fn format(self: IpAddress, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .ipv4 => |bytes| try writer.print(
                 "{d}.{d}.{d}.{d}",
                 .{ bytes[0], bytes[1], bytes[2], bytes[3] },
             ),
             .ipv6 => |value| {
-                // The standard formatter compresses IPv6, but omits the scope.
-                // Its bounded endpoint representation fits in 64 stack bytes.
-                var buffer: [64]u8 = undefined;
-                const native = std.net.Address.initIp6(value.bytes, 0, 0, 0);
-                const endpoint = std.fmt.bufPrint(&buffer, "{}", .{native}) catch unreachable;
-                const end = std.mem.indexOfScalar(u8, endpoint, ']') orelse unreachable;
-                try writer.writeAll(endpoint[1..end]);
+                const native: std.Io.net.Ip6Address.Unresolved = .{
+                    .bytes = value.bytes,
+                    .interface_name = null,
+                };
+                try native.format(writer);
                 if (value.scope_id != 0) {
                     try writer.print("%{d}", .{value.scope_id});
                 }
@@ -61,19 +67,10 @@ pub const IpEndpoint = struct {
     address: IpAddress,
     port: u16,
 
-    pub fn format(
-        self: IpEndpoint,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        if (fmt.len != 0) {
-            std.fmt.invalidFmtError(fmt, self);
-        }
-        _ = options;
+    pub fn format(self: IpEndpoint, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self.address) {
-            .ipv4 => try writer.print("{}:{d}", .{ self.address, self.port }),
-            .ipv6 => try writer.print("[{}]:{d}", .{ self.address, self.port }),
+            .ipv4 => try writer.print("{f}:{d}", .{ self.address, self.port }),
+            .ipv6 => try writer.print("[{f}]:{d}", .{ self.address, self.port }),
         }
     }
 };
@@ -86,7 +83,7 @@ pub const UnixPath = struct {
     length: u8 = 0,
 
     pub fn init(path: []const u8) Error!UnixPath {
-        if (path.len == 0 or path.len > capacity or std.mem.indexOfScalar(u8, path, 0) != null) {
+        if (path.len == 0 or path.len > capacity or std.mem.findScalar(u8, path, 0) != null) {
             return error.InvalidAddress;
         }
         var self: UnixPath = .{ .length = @intCast(path.len) };
@@ -183,18 +180,9 @@ pub const Address = union(enum) {
         };
     }
 
-    pub fn format(
-        self: Address,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        if (fmt.len != 0) {
-            std.fmt.invalidFmtError(fmt, self);
-        }
-        _ = options;
+    pub fn format(self: Address, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
-            .ip => |endpoint| try writer.print("{}", .{endpoint}),
+            .ip => |endpoint| try writer.print("{f}", .{endpoint}),
             .unix_path => |pathname| try writer.print("unix:{s}", .{pathname.slice()}),
             .unix_unnamed => try writer.writeAll("unix:(unnamed)"),
         }
@@ -225,20 +213,58 @@ pub const Peer = union(enum) {
         };
     }
 
-    pub fn format(
-        self: Peer,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        if (fmt.len != 0) {
-            std.fmt.invalidFmtError(fmt, self);
-        }
-        _ = options;
+    pub fn format(self: Peer, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
-            .ip => |endpoint| try writer.print("{}", .{endpoint}),
+            .ip => |endpoint| try writer.print("{f}", .{endpoint}),
             .unix => try writer.writeAll("unix"),
             .unknown => try writer.writeAll("unknown"),
         }
     }
 };
+
+test "numeric addresses preserve IPv6 scopes and format without resolution" {
+    const testing = std.testing;
+    const scoped = try Address.parse("fe80::1234%4294967295", 8080);
+    try testing.expectEqual(@as(u32, 4294967295), scoped.ip.address.ipv6.scope_id);
+    var buffer: [128]u8 = undefined;
+    try testing.expectEqualStrings(
+        "[fe80::1234%4294967295]:8080",
+        try std.fmt.bufPrint(&buffer, "{f}", .{scoped}),
+    );
+    try testing.expectEqualStrings(
+        "127.0.0.1:80",
+        try std.fmt.bufPrint(&buffer, "{f}", .{try Address.parse("127.0.0.1", 80)}),
+    );
+    try testing.expectEqualStrings(
+        "::ffff:192.0.2.1",
+        try std.fmt.bufPrint(&buffer, "{f}", .{try IpAddress.parse("::ffff:192.0.2.1")}),
+    );
+    try testing.expectEqualStrings(
+        "[::1]:0",
+        try std.fmt.bufPrint(&buffer, "{f}", .{Address.loopback6(0).peer()}),
+    );
+    try testing.expectEqualStrings(
+        "unix:socket",
+        try std.fmt.bufPrint(&buffer, "{f}", .{try Address.unix("socket")}),
+    );
+}
+
+test "numeric address parsing rejects hostnames and invalid scopes" {
+    const invalid = [_][]const u8{
+        "",
+        "localhost",
+        "256.1.2.3",
+        "127.0.0.1%1",
+        "fe80::1%",
+        "fe80::1%eth0",
+        "fe80::1%-1",
+        "fe80::1%+1",
+        "fe80::1%4294967296",
+        "fe80::1%1%2",
+        "[::1]",
+        "1:2:3:4:5:6:7:8:9",
+    };
+    for (invalid) |input| {
+        try std.testing.expectError(error.InvalidAddress, IpAddress.parse(input));
+    }
+}

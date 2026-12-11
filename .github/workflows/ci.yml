@@ -1,45 +1,42 @@
-name: HTTP Framework
+name: CI
 
 on:
   push:
     branches: [main]
-    paths:
-      - "build.zig"
-      - "build.zig.zon"
-      - "build/**"
-      - "src/**"
-      - "tests/**"
-      - "examples/**"
-      - "tools/**"
-      - ".github/workflows/ci.yml"
   pull_request:
-    paths:
-      - "build.zig"
-      - "build.zig.zon"
-      - "build/**"
-      - "src/**"
-      - "tests/**"
-      - "examples/**"
-      - "tools/**"
-      - ".github/workflows/ci.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: http-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
-    name: Zig 0.14.1 / Linux
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    name: Zig 0.17.1 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: "0.14.1"
-      - name: Check and test
-        run: zig build check test -Dio-backend=epoll -j2 --summary all
+          version: "0.17.1"
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: zig fmt --check build.zig build.zig.zon build src tools examples tests io-core
+      - name: Check and test HTTP framework
+        run: zig build check test http-smoke-server -Doptimize=ReleaseSafe -j2 --summary all
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test HTTP protocols and shutdown
+        run: python tests/http/smoke.py zig-out/bin/mox-http-smoke${{ runner.os == 'Windows' && '.exe' || '' }}
+      - name: Test I/O core
+        working-directory: io-core
+        run: zig build test -Doptimize=ReleaseSafe -j2 --summary all

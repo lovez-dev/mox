@@ -26,7 +26,7 @@ pub fn parseWithLimit(input: []u8, limit: usize) Error!?Frame {
         return null;
     }
     const first = input[0];
-    const opcode: types.WsOpcode = @enumFromInt(first & 0xf);
+    const opcode: types.WsOpcode = @fromBackingInt(@intCast(first & 0xf));
     const final = first & 0x80 != 0;
     if (first & 0x70 != 0 or input[1] & 0x80 == 0) {
         return error.ProtocolError;
@@ -150,7 +150,7 @@ pub fn validateClose(payload: []const u8) Error!void {
 }
 
 pub fn header(out: *[10]u8, opcode: types.WsOpcode, length: usize) []const u8 {
-    out[0] = 0x80 | @intFromEnum(opcode);
+    out[0] = 0x80 | @backingInt(opcode);
     if (length < 126) {
         out[1] = @intCast(length);
         return out[0..2];

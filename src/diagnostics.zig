@@ -1,6 +1,7 @@
 //! Bounded structured diagnostics for runtime and logging failures.
 
 const std = @import("std");
+const log_writer = @import("log_writer.zig");
 const io = @import("mox_io");
 
 pub const Phase = enum { running, cleanup };
@@ -27,27 +28,26 @@ pub fn notify(sink: ?Sink, event: Event) void {
 /// Optional synchronous stdout sink; event slices are borrowed only during this call.
 /// Output failures cannot be reported through the same failing sink.
 pub fn emit(event: Event) void {
-    var buffer: [4096]u8 = undefined;
-    var output = std.io.fixedBufferStream(&buffer);
-    write(output.writer(), event) catch |err| {
-        output.reset();
-        write(output.writer(), .{
+    var buffer: [4097]u8 = undefined;
+    var output = std.Io.Writer.fixed(buffer[0..4096]);
+    write(&output, event) catch |err| {
+        output.end = 0;
+        write(&output, .{
             .event = .diagnostic_log_failed,
             .error_name = @errorName(err),
         }) catch return;
     };
-    writeLine(output.getWritten()) catch return;
+    log_writer.writeLine(&buffer, output.end) catch return;
 }
 
-/// Write one complete JSON line to stdout. Callers decide how to report sink failures.
+/// Write one complete JSON line to stdout. Output errors follow the console facade.
 pub fn writeLine(record: []const u8) !void {
     var buffer: [4097]u8 = undefined;
     if (record.len >= buffer.len) {
         return error.NoSpaceLeft;
     }
     @memcpy(buffer[0..record.len], record);
-    buffer[record.len] = '\n';
-    try std.io.getStdOut().writeAll(buffer[0 .. record.len + 1]);
+    try log_writer.writeLine(&buffer, record.len);
 }
 
 /// Format UTC time into caller storage, clamping clock values outside 1970..9999.
@@ -72,11 +72,11 @@ pub fn formatTime(buffer: *[24]u8, milliseconds: i64) []const u8 {
     ) catch unreachable; // The clamped year and fixed-width fields occupy exactly 24 bytes.
 }
 
-fn write(writer: anytype, event: Event) !void {
+fn write(writer: *std.Io.Writer, event: Event) !void {
     const error_name = event.error_name[0..@min(event.error_name.len, 128)];
     var time: [24]u8 = undefined;
-    try std.json.stringify(.{
-        .time = formatTime(&time, std.time.milliTimestamp()),
+    try log_writer.json(.{
+        .time = formatTime(&time, @import("mox_io").wallTimeMs()),
         .level = if (event.level == .err) "error" else "warn",
         .event = @tagName(event.event),
         .msg = switch (event.event) {
@@ -98,8 +98,8 @@ fn write(writer: anytype, event: Event) !void {
 
 test "diagnostics retain native details and escape error text" {
     var buffer: [2048]u8 = undefined;
-    var output = std.io.fixedBufferStream(&buffer);
-    try write(output.writer(), .{
+    var output = std.Io.Writer.fixed(&buffer);
+    try write(&output, .{
         .event = .io_poll_failed,
         .error_name = "native \"failure\"\n",
         .native = .{ .domain = .linux_errno, .code = 5 },
@@ -111,7 +111,7 @@ test "diagnostics retain native details and escape error text" {
     const parsed = try std.json.parseFromSlice(
         std.json.Value,
         std.testing.allocator,
-        output.getWritten(),
+        output.buffered(),
         .{},
     );
     defer parsed.deinit();
@@ -135,18 +135,18 @@ test "diagnostics retain native details and escape error text" {
 test "diagnostics bound worst-case escaped error text and report short writers" {
     const error_name: [256]u8 = @splat(0);
     var buffer: [4096]u8 = undefined;
-    var output = std.io.fixedBufferStream(&buffer);
+    var output = std.Io.Writer.fixed(&buffer);
     const event: Event = .{
         .event = .tcp_nodelay_failed,
         .level = .warn,
         .error_name = &error_name,
     };
-    try write(output.writer(), event);
+    try write(&output, event);
 
     const parsed = try std.json.parseFromSlice(
         std.json.Value,
         std.testing.allocator,
-        output.getWritten(),
+        output.buffered(),
         .{},
     );
     defer parsed.deinit();
@@ -158,8 +158,8 @@ test "diagnostics bound worst-case escaped error text and report short writers" 
     try std.testing.expect(parsed.value.object.get("error_truncated").?.bool);
 
     var short_buffer: [8]u8 = undefined;
-    var short_output = std.io.fixedBufferStream(&short_buffer);
-    try std.testing.expectError(error.NoSpaceLeft, write(short_output.writer(), event));
+    var short_output = std.Io.Writer.fixed(&short_buffer);
+    try std.testing.expectError(error.NoSpaceLeft, write(&short_output, event));
 }
 
 test "UTC log timestamps handle epoch, leap day and clock bounds" {

@@ -48,15 +48,19 @@ pub fn unmapPages(bytes: []u8) void {
 }
 
 pub fn writeStderr(bytes: []const u8) void {
-    writeHandle(0xfffffff4, bytes);
+    writeHandle(0xfffffff4, bytes) catch {};
 }
 
 pub fn writeStdout(bytes: []const u8) void {
-    writeHandle(0xfffffff5, bytes);
+    writeStdoutAll(bytes) catch {};
 }
 
-fn writeHandle(stream: u32, bytes: []const u8) void {
-    const handle = GetStdHandle(stream) orelse return;
+pub fn writeStdoutAll(bytes: []const u8) error{NativeFailure}!void {
+    try writeHandle(0xfffffff5, bytes);
+}
+
+fn writeHandle(stream: u32, bytes: []const u8) error{NativeFailure}!void {
+    const handle = GetStdHandle(stream) orelse return error.NativeFailure;
     var offset: usize = 0;
     while (offset < bytes.len) {
         var count: u32 = 0;
@@ -68,7 +72,7 @@ fn writeHandle(stream: u32, bytes: []const u8) void {
             &count,
             null,
         ) == 0 or count == 0) {
-            return;
+            return error.NativeFailure;
         }
         offset += count;
     }

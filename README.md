@@ -1,46 +1,18 @@
 # mox
 
-Native asynchronous I/O and an HTTP framework in Zig. This repository currently contains two
-independent packages with different compiler requirements:
+An HTTP/1.1 framework built on a native asynchronous I/O core, using **Zig 0.17.1**.
+Routing, middleware, streaming, WebSocket, SSE, reverse proxying, static files and templates
+share the core's TCP completion loop and operation deadlines.
 
-| Package | Zig | Entry point | Status |
-| --- | --- | --- | --- |
-| [I/O core](io-core/README.md) | **0.17.1** | `io-core/` | Native TCP, operation deadlines and bounded cooperative scheduling |
-| HTTP framework | **0.14.1** | Repository root | HTTP/1.1, routing, middleware, WebSocket, SSE, static files and templates |
+## Installation
 
-The new I/O core is developed in `io-core/`. The HTTP framework and its existing `mox.io` runtime
-have not been migrated to Zig 0.17.1 and do not use the new core yet. Run each package's build
-commands from its own directory with its required compiler.
-
-## I/O core — Zig 0.17.1
-
-The core provides native TCP listeners and active IPv4/IPv6 connections using Linux epoll,
-Windows IOCP and macOS/FreeBSD kqueue. `IoRuntime` adds per-operation deadlines and a bounded
-FIFO callback scheduler. Storage is allocated during initialization; read/write buffers remain
-borrowed until their completions are consumed and released.
-
-```sh
-git clone https://github.com/lovez-dev/mox.git
-cd mox/io-core
-zig version
-zig build
-zig build test -Doptimize=ReleaseSafe
-```
-
-Use exactly Zig **0.17.1** for these commands. See the [I/O core README](io-core/README.md) for
-API usage, cancellation, shutdown and ownership rules. The public API is experimental. Native
-UDP integration and worker-thread execution are not implemented; FreeBSD needs native runtime
-validation. Optional [benchmarks](io-core/bench/README.md) run separately from CI.
-
-## HTTP framework — Zig 0.14.1
-
-From a Zig **0.14.1** application, add the root package:
+Use exactly Zig **0.17.1**. Add the framework to your application:
 
 ```sh
 zig fetch --save=mox git+https://github.com/lovez-dev/mox.git#main
 ```
 
-Attach it in `build.zig`:
+In `build.zig`:
 
 ```zig
 const dep = b.dependency("mox", .{ .target = target, .optimize = optimize });
@@ -64,40 +36,69 @@ pub fn main() !void {
 }
 ```
 
-From the repository root, run the basic server with `zig build run`, or the in-memory task board
-with `zig build run-board`. Both listen on loopback port 8080 by default. The board embeds its
-assets and stores up to 64 tasks; restarting clears them. Deploy behind a TLS-terminating proxy
-for HTTPS.
+Run the [basic server](examples/basic.zig) with `zig build run`, or the
+[in-memory task board](examples/board/main.zig) with `zig build run-board`.
+Both listen on `127.0.0.1:8080` by default. Pass a different board port with
+`zig build run-board -- 8081`. The board embeds its assets and stores up to 64 tasks;
+restarting clears them. Deploy behind a TLS-terminating proxy for HTTPS.
 
-Public namespaces include `mox.server`, `mox.router`, `mox.response`, `mox.middleware`,
-`mox.template`, `mox.multipart`, `mox.websocket`, `mox.sse`, `mox.observability`, `mox.io`
-and `mox.http`. The HTTP package's `mox.io` is separate from the Zig 0.17.1 core.
+## Runtime
 
-Handler execution and admission are explicit: configure `blocking_handlers`, `executor` and
-`max_inflight_requests` on `mox.server.Config`. Pass application-owned state through
-`application_state` and synchronize shared worker access. Metrics, rate-limit state and request-ID
-state are also caller-owned and must outlive their borrowing servers. CORS requires explicit
-allowed origins. Diagnostics and metrics are opt-in; see the [examples](examples) and
-[server API](src/server.zig) for configuration.
+The [I/O core](io-core/README.md) supplies the native TCP loops: epoll on Linux, IOCP on
+Windows, and kqueue on macOS/FreeBSD. The HTTP transport adapter uses its `IoRuntime`
+for accept, active connections, reads, writes and deadlines. A bounded executor handles
+blocking application callbacks and disk work. Complete sends track partial writes, and
+connection teardown waits for operations to retire before releasing their buffers.
 
-## Development and CI
+The framework exports `mox.io` for HTTP-facing address, filesystem and transport utilities.
+`mox.io.core` exposes the underlying I/O package. The core can also be developed independently
+from `io-core/` with the same compiler. Its public API is experimental; native UDP integration,
+DNS and TLS are outside the native TCP runtime.
 
-For the HTTP package, using Zig 0.14.1 from the repository root:
+## Application APIs
+
+Use the namespaces `mox.server`, `mox.router`, `mox.response`, `mox.middleware`,
+`mox.template`, `mox.multipart`, `mox.websocket`, `mox.sse`, `mox.observability` and `mox.http`.
+See the [examples](examples) and [server configuration](src/server/config.zig).
+
+Set `blocking_handlers` to run handlers on the bounded executor. Configure connection,
+in-flight request, body, output queue and memory limits in `mox.server.Config`. Pass owned
+application data through `application_state`; keep it valid until `serve` returns and
+synchronize access from worker callbacks. `ServerControl` provides explicit shutdown and close
+requests; shutdown grants a request grace period and then waits for I/O and worker retirement.
+
+Metrics, rate-limit state and request-ID state are caller-owned and must outlive every server
+borrowing them. Diagnostics and request logging are opt-in. CORS requires explicit allowed
+origins. Templates validate models and escaping at compile time; embedded files are immutable
+build outputs, while disk static files use the blocking executor.
+
+## Development
+
+From the repository root:
 
 ```sh
 zig build check test
+zig build check test -Doptimize=ReleaseSafe
 ```
 
-For the I/O core, using Zig 0.17.1 from `io-core/`:
+Exercise HTTP, WebSocket, SSE, disk files, proxying, worker callbacks and shutdown over real TCP:
 
 ```sh
-zig fmt --check .
-zig build test -Doptimize=ReleaseSafe
+zig build http-smoke-server -Doptimize=ReleaseSafe
+python tests/http/smoke.py zig-out/bin/mox-http-smoke
 ```
 
-CI runs one HTTP check/test job on Linux and one ReleaseSafe I/O-core test job each on Linux,
-Windows and macOS. Both workflows filter changes to their package paths. Benchmarks, sanitizers,
-additional examples and cross-compilation remain optional local checks.
+On Windows, append `.exe` to the executable path.
+
+From `io-core/`, run `zig build test -Doptimize=ReleaseSafe` for the core's unit and native-loop
+suite. Optional performance tooling and its pinned Tokio reference are documented in
+[the benchmark guide](io-core/bench/README.md).
+
+CI uses one job each on Linux, Windows and macOS, with the same Zig version and ReleaseSafe
+configuration for the HTTP framework and I/O core. Each job also runs the HTTP protocol
+regression client; Linux also checks formatting across the repository. Benchmarks, sanitizers
+and additional cross-compilation remain optional local checks.
+FreeBSD still requires validation on a native runner.
 
 ## License
 

@@ -479,7 +479,7 @@ fn reason(status: std.http.Status) []const u8 {
 }
 
 pub fn bodyAllowed(status: std.http.Status) bool {
-    return @intFromEnum(status) >= 200 and status != .no_content and status != .reset_content and
+    return @backingInt(status) >= 200 and status != .no_content and status != .reset_content and
         status != .not_modified;
 }
 
@@ -535,7 +535,7 @@ pub fn serialize(
     }
     var pos: usize = 0;
     try appendBytes(buf, &pos, "HTTP/1.1 ");
-    try appendUnsigned(buf, &pos, @intFromEnum(resp.status));
+    try appendUnsigned(buf, &pos, @backingInt(resp.status));
     try appendBytes(buf, &pos, " ");
     try appendBytes(buf, &pos, reason(resp.status));
     try appendBytes(buf, &pos, "\r\ncontent-type: ");
@@ -1034,9 +1034,9 @@ test "incremental chunk boundaries preserve trailers and pipelined tail" {
 test "chunk and trailer lines at the width limit accept split CRLF" {
     const allocator = std.testing.allocator;
     const size_prefix = "1;label=";
-    const size_line = size_prefix ++ "a" ** (max_chunk_line - size_prefix.len);
+    const size_line = size_prefix ++ @as([max_chunk_line - size_prefix.len]u8, @splat('a'));
     const trailer_prefix = "X-Checksum: ";
-    const trailer_line = trailer_prefix ++ "b" ** (max_chunk_line - trailer_prefix.len);
+    const trailer_line = trailer_prefix ++ @as([max_chunk_line - trailer_prefix.len]u8, @splat('b'));
     const body = size_line ++ "\r\nx\r\n0\r\n";
     const wire = body ++ trailer_line ++ "\r\n\r\n";
 
@@ -1119,8 +1119,12 @@ fn checkFuzzInput(_: void, bytes: []const u8) !void {
     }
 }
 
+fn fuzzHttp(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    try checkFuzzInput({}, buffer[0..smith.slice(&buffer)]);
+}
 test "fuzz HTTP and incremental chunk boundaries" {
-    try std.testing.fuzz({}, checkFuzzInput, .{ .corpus = &.{
+    try std.testing.fuzz({}, fuzzHttp, .{ .corpus = &.{
         "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
         "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabcGET /next HTTP/1.1\r\nHost: x\r\n\r\n",
         "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",

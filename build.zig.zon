@@ -2,8 +2,10 @@
     .name = .mox,
     .version = "0.1.0",
     .fingerprint = 0x3f50f07f12876f0,
-    .minimum_zig_version = "0.14.1",
-    .dependencies = .{},
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .io_core = .{ .path = "io-core" },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
@@ -14,5 +16,6 @@
         "examples",
         "LICENSE",
         "README.md",
+        "io-core",
     },
 }

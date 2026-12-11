@@ -13,7 +13,7 @@ pub const Options = struct {
 
 pub fn add(b: *std.Build, options: Options) *std.Build.Module {
     return generate(b, options) catch |err| std.process.fatal(
-        "cannot compile templates from {}: {}",
+        "cannot compile templates from {f}: {t}",
         .{ options.directory, err },
     );
 }
@@ -23,15 +23,12 @@ fn generate(b: *std.Build, options: Options) !*std.Build.Module {
     if (options.directory == .generated) {
         return error.GeneratedTemplateDirectoriesUnsupported;
     }
-    var root = try std.fs.cwd().openDir(
-        options.directory.getPath(b),
-        .{ .iterate = true, .no_follow = true },
-    );
-    defer root.close();
+    const root = try @import("embed.zig").openDirectory(b, options.directory);
+    defer root.close(b.graph.io);
     const files = b.addWriteFiles();
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     var count: usize = 0;
-    try discover(b, &files.step, options.directory, root, "", &paths, &count, 0);
+    try discover(b, options.directory, root, "", &paths, &count, 0);
     std.mem.sort(
         []const u8,
         paths.items,
@@ -54,8 +51,8 @@ fn generate(b: *std.Build, options: Options) !*std.Build.Module {
             gpa,
             try std.fmt.allocPrint(
                 gpa,
-                ".{{ .path = \"{}\", .text = @embedFile(\"{}\") }},\n",
-                .{ std.zig.fmtEscapes(path), std.zig.fmtEscapes(copied) },
+                ".{{ .path = \"{f}\", .text = @embedFile(\"{f}\") }},\n",
+                .{ std.zig.fmtString(path), std.zig.fmtString(copied) },
             ),
         );
     }
@@ -68,8 +65,8 @@ fn generate(b: *std.Build, options: Options) !*std.Build.Module {
             gpa,
             try std.fmt.allocPrint(
                 gpa,
-                ".{{ .path = \"{}\", .Model = @field(models, \"{}\") }},\n",
-                .{ std.zig.fmtEscapes(entry.path), std.zig.fmtEscapes(entry.model) },
+                ".{{ .path = \"{f}\", .Model = @field(models, \"{f}\") }},\n",
+                .{ std.zig.fmtString(entry.path), std.zig.fmtString(entry.model) },
             ),
         );
     }
@@ -82,9 +79,8 @@ fn generate(b: *std.Build, options: Options) !*std.Build.Module {
 
 fn discover(
     b: *std.Build,
-    step: *std.Build.Step,
     directory: std.Build.LazyPath,
-    dir: std.fs.Dir,
+    dir: std.Io.Dir,
     prefix: []const u8,
     paths: *std.ArrayListUnmanaged([]const u8),
     count: *usize,
@@ -93,17 +89,17 @@ fn discover(
     if (depth > 32) {
         return error.DirectoryDepthExceeded;
     }
-    _ = try step.addDirectoryWatchInput(
+    b.dependOnDirectoryContents(
         if (prefix.len == 0) directory else directory.path(b, prefix),
     );
     var iterator = dir.iterate();
-    while (try iterator.next()) |item| {
+    while (try iterator.next(b.graph.io)) |item| {
         count.* += 1;
         if (count.* > 4096) {
             return error.TooManyDirectoryEntries;
         }
         const kind = if (item.kind == .unknown)
-            (try @import("../tools/io/files.zig").stat(dir, item.name)).kind
+            (try @import("../tools/io/files.zig").stat(b.graph.io, dir, item.name)).kind
         else
             item.kind;
         const path = if (prefix.len == 0) b.dupe(item.name) else b.fmt(
@@ -115,9 +111,12 @@ fn discover(
         }
         switch (kind) {
             .directory => {
-                var child = try dir.openDir(item.name, .{ .iterate = true, .no_follow = true });
-                defer child.close();
-                try discover(b, step, directory, child, path, paths, count, depth + 1);
+                const child = try dir.openDir(b.graph.io, item.name, .{
+                    .iterate = true,
+                    .follow_symlinks = false,
+                });
+                defer child.close(b.graph.io);
+                try discover(b, directory, child, path, paths, count, depth + 1);
             },
             .file => {
                 if (std.mem.endsWith(u8, item.name, ".html")) {

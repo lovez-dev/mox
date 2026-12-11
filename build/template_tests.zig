@@ -227,8 +227,8 @@ pub fn add(
     var previous: ?*std.Build.Step = null;
     for (cases) |case| {
         const source = b.fmt(
-            "const t = @import(\"mox\").template;\ncomptime {{ _ = t.Template(\"{}\", {s}); }}\n",
-            .{ std.zig.fmtEscapes(case.source), case.model },
+            "const t = @import(\"mox\").template;\ncomptime {{ _ = t.Template(\"{f}\", {s}); }}\n",
+            .{ std.zig.fmtString(case.source), case.model },
         );
         previous = negative(
             b,

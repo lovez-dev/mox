@@ -12,8 +12,9 @@ pub const Kind = enum { image, module };
 /// `source` must be the directory opened from `input` relative to `cwd`.
 pub fn resolve(
     allocator: Allocator,
-    cwd: std.fs.Dir,
-    source: std.fs.Dir,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    source: std.Io.Dir,
     input: []const u8,
     output: []const u8,
     kind: Kind,
@@ -22,7 +23,7 @@ pub fn resolve(
         return error.InvalidArguments;
     }
 
-    const cwd_path = try cwd.realpathAlloc(allocator, ".");
+    const cwd_path = try cwd.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(cwd_path);
     const lexical_input = try path.resolve(allocator, &.{ cwd_path, input });
     defer allocator.free(lexical_input);
@@ -30,7 +31,7 @@ pub fn resolve(
     defer allocator.free(lexical_output);
     try checkOutside(allocator, lexical_input, lexical_output);
 
-    const actual_input = try source.realpathAlloc(allocator, ".");
+    const actual_input = try source.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(actual_input);
     // Preserve POSIX traversal of `..` after a symlink. Windows normalizes DOS paths first.
     const requested = if (builtin.os.tag == .windows) lexical_output else output;
@@ -38,7 +39,7 @@ pub fn resolve(
         .image => path.dirname(requested) orelse ".",
         .module => requested,
     };
-    const actual_directory = try resolveDirectory(allocator, cwd, directory);
+    const actual_directory = try resolveDirectory(allocator, io, cwd, directory);
     const actual_output = switch (kind) {
         .image => blk: {
             defer allocator.free(actual_directory);
@@ -53,7 +54,7 @@ pub fn resolve(
 }
 
 fn checkOutside(allocator: Allocator, input: []const u8, output: []const u8) !void {
-    const relative = try path.relative(allocator, input, output);
+    const relative = try path.relativeAlloc(allocator, input, null, input, output);
     defer allocator.free(relative);
     const outside = std.mem.eql(u8, relative, "..") or
         std.mem.startsWith(u8, relative, ".." ++ path.sep_str) or path.isAbsolute(relative);
@@ -62,19 +63,19 @@ fn checkOutside(allocator: Allocator, input: []const u8, output: []const u8) !vo
     }
 }
 
-fn resolveDirectory(allocator: Allocator, cwd: std.fs.Dir, directory: []const u8) ![]u8 {
-    if (try realpathIfExists(allocator, cwd, directory)) |existing| {
+fn resolveDirectory(allocator: Allocator, io: std.Io, cwd: std.Io.Dir, directory: []const u8) ![]u8 {
+    if (try realpathIfExists(allocator, io, cwd, directory)) |existing| {
         return existing;
     }
 
     // A missing destination can still have a symlink in one of its existing parents.
-    var parts = try path.componentIterator(directory);
-    var resolved = try cwd.realpathAlloc(allocator, parts.root() orelse ".");
+    var parts = path.componentIterator(directory);
+    var resolved = try realpathAlloc(allocator, io, cwd, parts.root() orelse ".");
     errdefer allocator.free(resolved);
     while (parts.next()) |part| {
         const candidate = try path.resolve(allocator, &.{ resolved, part.name });
         errdefer allocator.free(candidate);
-        const existing = try realpathIfExists(allocator, cwd, candidate);
+        const existing = try realpathIfExists(allocator, io, cwd, candidate);
         allocator.free(resolved);
         if (existing) |canonical| {
             allocator.free(candidate);
@@ -86,8 +87,14 @@ fn resolveDirectory(allocator: Allocator, cwd: std.fs.Dir, directory: []const u8
     return resolved;
 }
 
-fn realpathIfExists(allocator: Allocator, cwd: std.fs.Dir, name: []const u8) !?[]u8 {
-    return cwd.realpathAlloc(allocator, name) catch |err| switch (err) {
+fn realpathAlloc(allocator: Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8) ![]u8 {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const length = try dir.realPathFile(io, name, &buffer);
+    return allocator.dupe(u8, buffer[0..length]);
+}
+
+fn realpathIfExists(allocator: Allocator, io: std.Io, cwd: std.Io.Dir, name: []const u8) !?[]u8 {
+    return realpathAlloc(allocator, io, cwd, name) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
@@ -100,12 +107,13 @@ test "rejects image output through a directory symlink into input" {
     }
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
-    var input = try temp.dir.makeOpenPath("input/nested", .{});
-    defer input.close();
-    try temp.dir.symLink("input/nested", "alias", .{ .is_directory = true });
+    var input = try temp.dir.createDirPathOpen(std.testing.io, "input/nested", .{});
+    defer input.close(std.testing.io);
+    try temp.dir.symLink(std.testing.io, "input/nested", "alias", .{ .is_directory = true });
 
     try std.testing.expectError(error.OutputInsideInput, resolve(
         std.testing.allocator,
+        std.testing.io,
         temp.dir,
         input,
         "input/nested",
@@ -120,13 +128,14 @@ test "rejects module output at an alias of an input directory" {
     }
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
-    var input = try temp.dir.makeOpenPath("input", .{});
-    defer input.close();
-    try input.makeDir("nested");
-    try temp.dir.symLink("input/nested", "alias", .{ .is_directory = true });
+    var input = try temp.dir.createDirPathOpen(std.testing.io, "input", .{});
+    defer input.close(std.testing.io);
+    try input.createDir(std.testing.io, "nested", .default_dir);
+    try temp.dir.symLink(std.testing.io, "input/nested", "alias", .{ .is_directory = true });
 
     try std.testing.expectError(error.OutputInsideInput, resolve(
         std.testing.allocator,
+        std.testing.io,
         temp.dir,
         input,
         "input",
@@ -142,35 +151,37 @@ test "rejects a missing module path reached by traversing dot-dot after a symlin
     }
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
-    var input = try temp.dir.makeOpenPath("input", .{});
-    defer input.close();
-    try input.makeDir("nested");
-    try temp.dir.symLink("input/nested", "alias", .{ .is_directory = true });
+    var input = try temp.dir.createDirPathOpen(std.testing.io, "input", .{});
+    defer input.close(std.testing.io);
+    try input.createDir(std.testing.io, "nested", .default_dir);
+    try temp.dir.symLink(std.testing.io, "input/nested", "alias", .{ .is_directory = true });
 
     try std.testing.expectError(error.OutputInsideInput, resolve(
         std.testing.allocator,
+        std.testing.io,
         temp.dir,
         input,
         "input",
         "alias/../missing/module",
         .module,
     ));
-    try std.testing.expectError(error.FileNotFound, input.access("missing", .{}));
+    try std.testing.expectError(error.FileNotFound, input.access(std.testing.io, "missing", .{}));
 }
 
 test "allows missing output parents in a sibling with a common name prefix" {
     const allocator = std.testing.allocator;
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
-    var input = try temp.dir.makeOpenPath("input", .{});
-    defer input.close();
-    const temp_path = try temp.dir.realpathAlloc(allocator, ".");
+    var input = try temp.dir.createDirPathOpen(std.testing.io, "input", .{});
+    defer input.close(std.testing.io);
+    const temp_path = try temp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(temp_path);
     const expected = try path.resolve(allocator, &.{ temp_path, "input-output/nested/image.lzfs" });
     defer allocator.free(expected);
 
     const output = try resolve(
         allocator,
+        std.testing.io,
         temp.dir,
         input,
         "input",
@@ -180,5 +191,45 @@ test "allows missing output parents in a sibling with a common name prefix" {
     defer allocator.free(output);
 
     try std.testing.expectEqualStrings(expected, output);
-    try std.testing.expectError(error.FileNotFound, temp.dir.access("input-output", .{}));
+    try std.testing.expectError(error.FileNotFound, temp.dir.access(std.testing.io, "input-output", .{}));
+}
+
+test "rejects lexical image and module output inside input" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const input = try temp.dir.createDirPathOpen(io, "input", .{});
+    defer input.close(io);
+
+    for ([_]struct { output: []const u8, kind: Kind }{
+        .{ .output = "input/image.lzfs", .kind = .image },
+        .{ .output = "input", .kind = .module },
+        .{ .output = "input/missing/module", .kind = .module },
+    }) |case| {
+        try std.testing.expectError(error.OutputInsideInput, resolve(
+            std.testing.allocator,
+            io,
+            temp.dir,
+            input,
+            "input",
+            case.output,
+            case.kind,
+        ));
+    }
+}
+
+test "allows an existing sibling module directory with owned output" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const input = try temp.dir.createDirPathOpen(io, "input", .{});
+    defer input.close(io);
+    try temp.dir.createDir(io, "output", .default_dir);
+    const expected = try temp.dir.realPathFileAlloc(io, "output", allocator);
+    defer allocator.free(expected);
+
+    const output = try resolve(allocator, io, temp.dir, input, "input", "output", .module);
+    defer allocator.free(output);
+    try std.testing.expectEqualStrings(expected, output);
 }

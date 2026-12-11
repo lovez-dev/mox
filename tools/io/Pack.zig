@@ -23,8 +23,8 @@ const Entry = struct {
 };
 
 const Frame = struct {
-    dir: std.fs.Dir,
-    iterator: std.fs.Dir.Iterator,
+    dir: std.Io.Dir,
+    iterator: std.Io.Dir.Iterator,
     prefix: []const u8,
     owned: bool,
 };
@@ -34,14 +34,14 @@ entries: std.ArrayListUnmanaged(Entry) = .empty,
 path_bytes: u64 = 0,
 data_bytes: u64 = 0,
 
-pub fn init(allocator: Allocator, root: std.fs.Dir, options: Options) !Pack {
+pub fn init(allocator: Allocator, io: std.Io, root: std.Io.Dir, options: Options) !Pack {
     var self: Pack = .{ .allocator = allocator };
     errdefer self.deinit();
     var stack: std.ArrayListUnmanaged(Frame) = .empty;
     defer {
         for (stack.items) |*frame| {
             if (frame.owned) {
-                frame.dir.close();
+                frame.dir.close(io);
             }
         }
         stack.deinit(allocator);
@@ -52,17 +52,17 @@ pub fn init(allocator: Allocator, root: std.fs.Dir, options: Options) !Pack {
     );
     while (stack.items.len != 0) {
         const frame = &stack.items[stack.items.len - 1];
-        const item = try frame.iterator.next() orelse {
+        const item = try frame.iterator.next(io) orelse {
             var finished = stack.pop().?;
             if (finished.owned) {
-                finished.dir.close();
+                finished.dir.close(io);
             }
             continue;
         };
         if (self.entries.items.len >= options.max_entries) {
             return error.TooManyEntries;
         }
-        const metadata = try files.stat(frame.dir, item.name);
+        const metadata = try files.stat(io, frame.dir, item.name);
         const kind: mox_io.fs.Kind = switch (metadata.kind) {
             .file => .file,
             .directory => .directory,
@@ -93,12 +93,15 @@ pub fn init(allocator: Allocator, root: std.fs.Dir, options: Options) !Pack {
             return error.ImageTooLarge;
         }
         if (kind == .directory) {
-            var child = try frame.dir.openDir(item.name, .{ .iterate = true, .no_follow = true });
+            const child = try frame.dir.openDir(io, item.name, .{
+                .iterate = true,
+                .follow_symlinks = false,
+            });
             stack.append(
                 allocator,
                 .{ .dir = child, .iterator = child.iterate(), .prefix = key, .owned = true },
             ) catch |err| {
-                child.close();
+                child.close(io);
                 return err;
             };
         }
@@ -144,7 +147,7 @@ pub fn size(self: Pack) !u64 {
     return add(try add(Image.header_size, index_size), try add(self.path_bytes, self.data_bytes));
 }
 
-pub fn write(self: Pack, root: std.fs.Dir, writer: anytype) !void {
+pub fn write(self: Pack, io: std.Io, root: std.Io.Dir, writer: anytype) !void {
     var header: [Image.header_size]u8 = undefined;
     @memcpy(header[0..8], Image.magic);
     Image.write(u32, header[8..12], Image.version);
@@ -175,16 +178,16 @@ pub fn write(self: Pack, root: std.fs.Dir, writer: anytype) !void {
         if (item.kind != .file) {
             continue;
         }
-        const file = try openFile(root, item.path);
-        defer file.close();
-        const before = try file.stat();
+        const file = try openFile(io, root, item.path);
+        defer file.close(io);
+        const before = try file.stat(io);
         if (before.kind != .file or before.size != item.size) {
             return error.FileChanged;
         }
         var offset: u64 = 0;
         while (offset < item.size) {
             const count: usize = @intCast(@min(buffer.len, item.size - offset));
-            const read = try file.pread(buffer[0..count], offset);
+            const read = try file.readPositional(io, &.{buffer[0..count]}, offset);
             if (read == 0) {
                 return error.FileChanged;
             }
@@ -192,8 +195,8 @@ pub fn write(self: Pack, root: std.fs.Dir, writer: anytype) !void {
             offset += read;
         }
 
-        const after = try file.stat();
-        if (after.size != before.size or after.mtime != before.mtime) {
+        const after = try file.stat(io);
+        if (after.size != before.size or after.mtime.nanoseconds != before.mtime.nanoseconds) {
             return error.FileChanged;
         }
     }
@@ -214,26 +217,26 @@ fn find(self: Pack, name: []const u8) ?usize {
 }
 
 /// Refuse links in every path component, even on hosts without resolve_beneath.
-fn openFile(root: std.fs.Dir, name: []const u8) !std.fs.File {
+fn openFile(io: std.Io, root: std.Io.Dir, name: []const u8) !std.Io.File {
     var directory = root;
     var owned = false;
     defer if (owned) {
-        directory.close();
+        directory.close(io);
     };
     var start: usize = 0;
     for (name, 0..) |byte, index| {
         if (byte != '/') {
             continue;
         }
-        const next = try directory.openDir(name[start..index], .{ .no_follow = true });
+        const next = try directory.openDir(io, name[start..index], .{ .follow_symlinks = false });
         if (owned) {
-            directory.close();
+            directory.close(io);
         }
         directory = next;
         owned = true;
         start = index + 1;
     }
-    return files.openFile(directory, name[start..]);
+    return files.openFile(io, directory, name[start..]);
 }
 
 fn lessThan(_: void, left: Entry, right: Entry) bool {

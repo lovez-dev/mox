@@ -47,7 +47,7 @@ const PollRecovery = struct {
             .attempt = self.attempts,
             .retry_delay_ms = delay_ms,
         });
-        std.Thread.sleep(@as(u64, delay_ms) * std.time.ns_per_ms);
+        io.sleepMs(delay_ms);
     }
 };
 
@@ -628,9 +628,9 @@ const Server = struct {
         fn respond(c: *Connection, response: response_types.Response) ResponseError!void {
             _ = c.recordHandlerFailure();
             c.request_state.response = response;
-            c.request_state.observation.status = @intCast(@intFromEnum(response.status));
+            c.request_state.observation.status = @intCast(@backingInt(response.status));
             c.mode = .response;
-            if (@intFromEnum(response.status) < 200 and response.ws_handler == null) {
+            if (@backingInt(response.status) < 200 and response.ws_handler == null) {
                 try c.fail(.internal_server_error);
                 return;
             }
@@ -712,7 +712,7 @@ const Server = struct {
         fn startFile(c: *Connection, response: response_types.Response) !void {
             if (c.server.config.assets) |assets| {
                 if (assets.readFile(
-                    std.mem.trimLeft(u8, response.file_path, "/"),
+                    std.mem.trimStart(u8, response.file_path, "/"),
                 ) catch null) |data| {
                     try c.headers(response, data.len, false);
                     if (!c.headOnly()) {
@@ -1356,7 +1356,7 @@ const Server = struct {
         };
         self.router = try routing.Router.init(self.budget.allocator(), config.routes);
         errdefer self.router.deinit();
-        try self.loop.init(io.mem.page_allocator.allocator(), try loopOptions(config));
+        try self.loop.init(std.heap.page_allocator, try loopOptions(config));
         errdefer self.loop.deinit() catch
             @panic("initialized empty server loop could not be released");
         self.listener = try self.loop.listen(config.address, .{ .backlog = 256 });
@@ -1727,7 +1727,7 @@ test "websocket upgrade separates allocation failure and preserves the first err
         connection.closeWithError(error.SecondaryFailure);
         const event = connection.request_state.observation.finish(1, false).?;
 
-        try std.testing.expectEqual(@intFromEnum(scenario.status), event.status);
+        try std.testing.expectEqual(@backingInt(scenario.status), event.status);
         try std.testing.expectEqualStrings(@errorName(scenario.cause), event.error_name.?);
         try std.testing.expect(connection.transport.closing);
     }

@@ -16,6 +16,7 @@ pub const mapPages = native.mapPages;
 pub const unmapPages = native.unmapPages;
 pub const writeStderr = native.writeStderr;
 pub const writeStdout = native.writeStdout;
+pub const writeStdoutAll = native.writeStdoutAll;
 pub const exit = native.exit;
 pub const now = native.now;
 pub const threadId = native.threadId;

@@ -24,7 +24,7 @@ pub fn cache(comptime max_age_seconds: u32) Middleware {
             return struct {
                 fn handle(ctx: *Context) !Response {
                     var resp = try next(ctx);
-                    const code = @intFromEnum(resp.status);
+                    const code = @backingInt(resp.status);
                     if (code >= 200 and code < 300) {
                         resp.headers = try appendHeaders(ctx.gpa, resp.headers, &.{.{
                             .name = "cache-control",

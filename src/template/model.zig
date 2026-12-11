@@ -18,7 +18,7 @@ fn fieldType(comptime T: type, comptime path: []const u8) type {
         @compileError("field '" ++ part ++ "' in " ++ @typeName(T) ++ ": missing field");
     }
     return fieldType(
-        std.meta.fields(T)[std.meta.fieldIndex(T, part).?].type,
+        @FieldType(T, part),
         if (dot == path.len) "" else path[dot + 1 ..],
     );
 }

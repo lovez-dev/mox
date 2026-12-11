@@ -46,20 +46,27 @@ pub fn unmapPages(bytes: []u8) void {
 }
 
 pub fn writeStderr(bytes: []const u8) void {
-    writeHandle(2, bytes);
+    writeHandle(2, bytes) catch {};
 }
 
 pub fn writeStdout(bytes: []const u8) void {
-    writeHandle(1, bytes);
+    writeStdoutAll(bytes) catch {};
 }
 
-fn writeHandle(stream: c_int, bytes: []const u8) void {
+pub fn writeStdoutAll(bytes: []const u8) error{NativeFailure}!void {
+    try writeHandle(1, bytes);
+}
+
+fn writeHandle(stream: c_int, bytes: []const u8) error{NativeFailure}!void {
     var offset: usize = 0;
     while (offset < bytes.len) {
         const count = write(stream, bytes[offset..].ptr, bytes.len - offset);
-        if (count <= 0) {
-            return;
+        if (count < 0) {
+            const code = (if (builtin.os.tag == .linux) posix_abi.__errno_location() else posix_abi.__error()).*;
+            if (code == 4) continue; // EINTR leaves the unwritten suffix owned by this call.
+            return error.NativeFailure;
         }
+        if (count == 0) return error.NativeFailure;
         offset += @intCast(count);
     }
 }

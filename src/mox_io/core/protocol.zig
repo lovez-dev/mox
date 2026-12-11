@@ -1,4 +1,4 @@
-//! Shared backend capabilities, statistics and execution protocol.
+//! Blocking worker requests and retirement events for the HTTP transport.
 
 const t = @import("values.zig");
 
@@ -39,36 +39,6 @@ pub const Event = struct {
     /// Close requests use resource reservations instead of ordinary operation slots.
     closed_handle: ?t.Handle = null,
     close_released: bool = true,
-};
-
-pub const Capabilities = struct {
-    ipv4: bool = false,
-    ipv6: bool = false,
-    unix_stream: bool = false,
-    registered_files: bool = false,
-    native_files: bool = false,
-    file_workers: bool = false,
-    registered_buffers: bool = false,
-    multishot: bool = false,
-    zero_copy: bool = false,
-};
-
-pub const NativeStats = struct {
-    submissions: u64 = 0,
-    completions: u64 = 0,
-    polls: u64 = 0,
-    wakeups: u64 = 0,
-    worker_jobs: u64 = 0,
-    workers: u32 = 0,
-    cancellations: u64 = 0,
-    native_cqes: u64 = 0,
-
-    /// Active io_uring table capacity, retained file references and SQE usage.
-    fixed_file_capacity: u32 = 0,
-    registered_files: u32 = 0,
-    fixed_file_submissions: u64 = 0,
-    kernel_mapped_bytes: usize = 0,
-    shared_executor: bool = false,
 };
 
 pub const CloseResult = struct {

@@ -195,12 +195,12 @@ pub fn problem(
         detail: []const u8,
     }{
         .type = "about:blank",
-        .status = @intFromEnum(status),
+        .status = @backingInt(status),
         .title = title,
         .detail = detail,
     };
 
-    const body = try std.json.stringifyAlloc(gpa, pd, .{});
+    const body = try std.json.Stringify.valueAlloc(gpa, pd, .{});
     return .{
         .status = status,
         .body = body,

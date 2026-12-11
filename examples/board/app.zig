@@ -258,7 +258,7 @@ fn checkedTitle(value: []const u8) ?[]const u8 {
 fn json(allocator: std.mem.Allocator, status: std.http.Status, value: anytype) !Reply {
     return .{
         .status = status,
-        .body = try std.json.stringifyAlloc(allocator, value, .{}),
+        .body = try std.json.Stringify.valueAlloc(allocator, value, .{}),
     };
 }
 

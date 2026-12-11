@@ -16,9 +16,9 @@ test "trusted HTML preserves markup while ordinary text stays escaped across sin
     const allocated = try Page.renderAlloc(std.testing.allocator, data, .{});
     defer std.testing.allocator.free(allocated);
     try std.testing.expectEqualStrings(expected, allocated);
-    var writer = std.io.fixedBufferStream(&output);
-    try Page.renderTo(writer.writer(), data, .{});
-    try std.testing.expectEqualStrings(expected, writer.getWritten());
+    var writer = std.Io.Writer.fixed(&output);
+    try Page.renderTo(&writer, data, .{});
+    try std.testing.expectEqualStrings(expected, writer.buffered());
 }
 
 test "trusted HTML still validates text, input and output budgets, and cancellation" {
@@ -194,15 +194,15 @@ test "all sinks agree and writer failures propagate" {
     defer std.testing.allocator.free(allocated);
     try std.testing.expectEqualStrings(direct, allocated);
     var bytes: [512]u8 = undefined;
-    var writer = std.io.fixedBufferStream(&bytes);
-    try Page.renderTo(writer.writer(), value, .{});
-    try std.testing.expectEqualStrings(direct, writer.getWritten());
+    var writer = std.Io.Writer.fixed(&bytes);
+    try Page.renderTo(&writer, value, .{});
+    try std.testing.expectEqualStrings(direct, writer.buffered());
     var short: [8]u8 = undefined;
-    var failing = std.io.fixedBufferStream(&short);
-    try std.testing.expectError(error.NoSpaceLeft, Page.renderTo(failing.writer(), value, .{}));
+    var failing = std.Io.Writer.fixed(&short);
+    try std.testing.expectError(error.WriteFailed, Page.renderTo(&failing, value, .{}));
 
     const DirectResult = @TypeOf(Page.renderInto(&buffer, value, .{}));
-    const WriterResult = @TypeOf(Page.renderTo(writer.writer(), value, .{}));
+    const WriterResult = @TypeOf(Page.renderTo(&writer, value, .{}));
     const DirectError = @typeInfo(DirectResult).error_union.error_set;
     const WriterError = @typeInfo(WriterResult).error_union.error_set;
     try std.testing.expect(DirectError != anyerror);
@@ -422,12 +422,12 @@ test "escaping and forbidden bytes at vector and scan block boundaries" {
                 '\'' => "&#39;",
                 else => text[position..][0..1],
             };
-            var reference = std.io.fixedBufferStream(&expected);
-            try reference.writer().writeAll(text[0..position]);
-            try reference.writer().writeAll(replacement);
-            try reference.writer().writeAll(text[position + 1 ..]);
+            var reference = std.Io.Writer.fixed(&expected);
+            try reference.writeAll(text[0..position]);
+            try reference.writeAll(replacement);
+            try reference.writeAll(text[position + 1 ..]);
             try std.testing.expectEqualStrings(
-                reference.getWritten(),
+                reference.buffered(),
                 try Page.renderInto(&buffer, .{ .value = &text }, .{}),
             );
         }
@@ -463,9 +463,9 @@ test "dense escaping agrees across allocation and writer sinks" {
     const allocated = try Page.renderAlloc(std.testing.allocator, .{ .value = &text }, .{});
     defer std.testing.allocator.free(allocated);
     try std.testing.expectEqualStrings(&expected, allocated);
-    var writer = std.io.fixedBufferStream(&output);
-    try Page.renderTo(writer.writer(), .{ .value = &text }, .{});
-    try std.testing.expectEqualStrings(&expected, writer.getWritten());
+    var writer = std.Io.Writer.fixed(&output);
+    try Page.renderTo(&writer, .{ .value = &text }, .{});
+    try std.testing.expectEqualStrings(&expected, writer.buffered());
     try std.testing.expectError(
         error.OutputLimitExceeded,
         Page.renderInto(&output, .{ .value = &text }, .{ .max_output_bytes = expected.len - 1 }),

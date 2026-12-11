@@ -205,8 +205,7 @@ pub const memory = struct {
                 : [destination] "0" (destination),
                   [source] "1" (source),
                   [length] "2" (length),
-                : "memory"
-            );
+                : "memory");
             return destination;
         }
         // Volatile byte accesses prevent lowering this fallback back into a memcpy call.
@@ -229,8 +228,7 @@ pub const memory = struct {
                 : [destination] "0" (destination),
                   [length] "1" (length),
                   [value] "{eax}" (value),
-                : "memory"
-            );
+                : "memory");
             return destination;
         }
 
@@ -266,8 +264,7 @@ pub const memory = struct {
                 : [destination] "0" (output),
                   [source] "1" (input),
                   [length] "2" (length),
-                : "memory"
-            );
+                : "memory");
             return destination;
         }
 

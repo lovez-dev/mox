@@ -1,6 +1,7 @@
 //! Request logging and request identifiers.
 
 const std = @import("std");
+const log_writer = @import("../log_writer.zig");
 const diagnostics = @import("../diagnostics.zig");
 const context = @import("../context.zig");
 
@@ -19,20 +20,23 @@ pub const logging = jsonLog;
 /// Without a matched route template, the path is the fixed label "(unmatched)".
 /// Use either this wrapper or Config.on_request_complete for one access record per request.
 pub fn jsonLog(comptime next: Handler) Handler {
-    return jsonLogTo(next, diagnostics.writeLine);
+    return jsonLogTo(next, null);
 }
 
-fn jsonLogTo(comptime next: Handler, comptime sink: anytype) Handler {
+fn jsonLogTo(
+    comptime next: Handler,
+    comptime sink: ?*const fn ([]const u8) anyerror!void,
+) Handler {
     return struct {
         fn handle(ctx: *Context) !Response {
             const started_ns = @import("mox_io").now();
             const response = try next(ctx);
             const elapsed_ms = (@import("mox_io").now() - started_ns) / 1_000_000;
 
-            var buffer: [4096]u8 = undefined;
-            var output = std.io.fixedBufferStream(&buffer);
+            var buffer: [4097]u8 = undefined;
+            var output = std.Io.Writer.fixed(buffer[0..4096]);
             writeRequestLog(
-                output.writer(),
+                &output,
                 ctx.request,
                 ctx.route_path orelse "(unmatched)",
                 response,
@@ -41,16 +45,22 @@ fn jsonLogTo(comptime next: Handler, comptime sink: anytype) Handler {
                 diagnostics.emit(.{ .event = .http_log_failed, .error_name = @errorName(err) });
                 return response;
             };
-            sink(output.getWritten()) catch |err| {
-                diagnostics.emit(.{ .event = .http_log_failed, .error_name = @errorName(err) });
-            };
+            if (sink) |write| {
+                write(output.buffered()) catch |err| {
+                    diagnostics.emit(.{ .event = .http_log_failed, .error_name = @errorName(err) });
+                };
+            } else {
+                log_writer.writeLine(&buffer, output.end) catch |err| {
+                    diagnostics.emit(.{ .event = .http_log_failed, .error_name = @errorName(err) });
+                };
+            }
             return response;
         }
     }.handle;
 }
 
 fn writeRequestLog(
-    writer: anytype,
+    writer: *std.Io.Writer,
     request: *const @import("../http.zig").Request,
     path_template: []const u8,
     response: Response,
@@ -68,8 +78,8 @@ fn writeRequestLog(
     }
 
     var time: [24]u8 = undefined;
-    try std.json.stringify(.{
-        .time = diagnostics.formatTime(&time, std.time.milliTimestamp()),
+    try log_writer.json(.{
+        .time = diagnostics.formatTime(&time, @import("mox_io").wallTimeMs()),
         .msg = "HTTP request completed",
         .level = "info",
         .event = "http_request",
@@ -78,7 +88,7 @@ fn writeRequestLog(
         .method = @tagName(request.method),
         .path = path[0..@min(path.len, 256)],
         .path_truncated = path.len > 256,
-        .status = @intFromEnum(response.status),
+        .status = @backingInt(response.status),
         .duration_ms = elapsed_ms,
     }, .{}, writer);
 }
@@ -172,12 +182,12 @@ test "request logs are structured, bounded and exclude private request data" {
     };
 
     var buffer: [4096]u8 = undefined;
-    var output = std.io.fixedBufferStream(&buffer);
-    try writeRequestLog(output.writer(), &request, "/tasks/:id", response, 7);
+    var output = std.Io.Writer.fixed(&buffer);
+    try writeRequestLog(&output, &request, "/tasks/:id", response, 7);
     const record = try std.json.parseFromSlice(
         std.json.Value,
         std.testing.allocator,
-        output.getWritten(),
+        output.buffered(),
         .{},
     );
     defer record.deinit();
@@ -189,14 +199,14 @@ test "request logs are structured, bounded and exclude private request data" {
     try std.testing.expectEqualStrings("/tasks/:id", fields.get("path").?.string);
     try std.testing.expectEqual(@as(i64, 7), fields.get("duration_ms").?.integer);
     try std.testing.expect(fields.get("time").?.string.len == 24);
-    try std.testing.expect(std.mem.indexOf(u8, output.getWritten(), "private") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "private") == null);
 
     var long_request = request;
-    const long_path = "/" ++ "x" ** 300;
+    const long_path = "/" ++ @as([300]u8, @splat('x'));
     long_request.path = long_path;
-    output.reset();
+    output.end = 0;
     try writeRequestLog(
-        output.writer(),
+        &output,
         &long_request,
         long_path,
         .{},
@@ -205,7 +215,7 @@ test "request logs are structured, bounded and exclude private request data" {
     const bounded = try std.json.parseFromSlice(
         std.json.Value,
         std.testing.allocator,
-        output.getWritten(),
+        output.buffered(),
         .{},
     );
     defer bounded.deinit();
@@ -215,10 +225,10 @@ test "request logs are structured, bounded and exclude private request data" {
     try std.testing.expect(bounded.value.object.get("request_id").? == .null);
 
     var tiny_buffer: [1]u8 = undefined;
-    var tiny_output = std.io.fixedBufferStream(&tiny_buffer);
+    var tiny_output = std.Io.Writer.fixed(&tiny_buffer);
     try std.testing.expectError(
         error.NoSpaceLeft,
-        writeRequestLog(tiny_output.writer(), &request, "/tasks/:id", response, 0),
+        writeRequestLog(&tiny_output, &request, "/tasks/:id", response, 0),
     );
 }
 
@@ -265,16 +275,16 @@ test "request logs escape field content and bound response request IDs" {
     const request = http.parse("GET /private HTTP/1.1\r\nHost: x\r\n\r\n").request;
     const path_template = "/tasks\n\"extra\"";
     const response: Response = .{
-        .headers = &.{.{ .name = "x-request-id", .value = "r" ** 128 }},
+        .headers = &.{.{ .name = "x-request-id", .value = &@as([128]u8, @splat('r')) }},
     };
 
     var buffer: [4096]u8 = undefined;
-    var output = std.io.fixedBufferStream(&buffer);
-    try writeRequestLog(output.writer(), &request, path_template, response, 0);
+    var output = std.Io.Writer.fixed(&buffer);
+    try writeRequestLog(&output, &request, path_template, response, 0);
     const record = try std.json.parseFromSlice(
         std.json.Value,
         std.testing.allocator,
-        output.getWritten(),
+        output.buffered(),
         .{},
     );
     defer record.deinit();
@@ -284,29 +294,29 @@ test "request logs escape field content and bound response request IDs" {
     try std.testing.expect(record.value.object.get("request_id_truncated").?.bool);
 
     const boundary: Response = .{
-        .headers = &.{.{ .name = "x-request-id", .value = "r" ** 64 }},
+        .headers = &.{.{ .name = "x-request-id", .value = &@as([64]u8, @splat('r')) }},
     };
     var boundary_buffer: [4096]u8 = undefined;
-    var boundary_output = std.io.fixedBufferStream(&boundary_buffer);
-    try writeRequestLog(boundary_output.writer(), &request, path_template, boundary, 0);
+    var boundary_output = std.Io.Writer.fixed(&boundary_buffer);
+    try writeRequestLog(&boundary_output, &request, path_template, boundary, 0);
     const boundary_record = try std.json.parseFromSlice(
         std.json.Value,
         std.testing.allocator,
-        boundary_output.getWritten(),
+        boundary_output.buffered(),
         .{},
     );
     defer boundary_record.deinit();
 
     const boundary_id = boundary_record.value.object.get("request_id").?.string;
-    try std.testing.expectEqualStrings("r" ** 64, boundary_id);
+    try std.testing.expectEqualStrings(&@as([64]u8, @splat('r')), boundary_id);
     try std.testing.expect(!boundary_record.value.object.get("request_id_truncated").?.bool);
-    try std.testing.expect(std.mem.indexOfScalar(u8, output.getWritten(), '\n') == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, output.buffered(), '\n') == null);
 
     var tiny_buffer: [1]u8 = undefined;
-    var tiny_output = std.io.fixedBufferStream(&tiny_buffer);
+    var tiny_output = std.Io.Writer.fixed(&tiny_buffer);
     try std.testing.expectError(
         error.NoSpaceLeft,
-        writeRequestLog(tiny_output.writer(), &request, path_template, response, 0),
+        writeRequestLog(&tiny_output, &request, path_template, response, 0),
     );
 }
 

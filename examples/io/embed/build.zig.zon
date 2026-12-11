@@ -2,7 +2,7 @@
     .name = .mox_io_embed_example,
     .fingerprint = 0x8b727fde24b6d326,
     .version = "0.1.0",
-    .minimum_zig_version = "0.14.1",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{ .mox = .{ .path = "../../.." } },
     .paths = .{
         "build.zig",
