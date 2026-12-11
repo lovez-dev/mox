@@ -781,16 +781,19 @@ pub fn writeFd(fd: i32, bytes: []const u8) PollError!usize {
 
 /// Returns a monotonic timestamp; clock errors are distinct from I/O errors.
 pub fn monotonicNs() error{ Interrupted, ClockUnavailable }!u128 {
-    var time: Timespec = undefined;
-    const raw = syscall(nr.clock_gettime, .{ clock_monotonic, @intFromPtr(&time), 0, 0, 0, 0 });
+    // The standard Linux entry uses the kernel vDSO when available and falls
+    // back to clock_gettime on kernels without it. Both use CLOCK_MONOTONIC;
+    // every read remains fresh and deadlines retain their nanosecond epoch.
+    var time: std.os.linux.timespec = undefined;
+    const raw = std.os.linux.clock_gettime(.MONOTONIC, &time);
     if (raw != 0) {
-        return if (errno(raw) == errno_codes.intr) error.Interrupted else error.ClockUnavailable;
+        return if (errno(@bitCast(raw)) == errno_codes.intr) error.Interrupted else error.ClockUnavailable;
     }
-    if (time.seconds < 0 or time.nanoseconds < 0 or time.nanoseconds >= std.time.ns_per_s) {
+    if (time.sec < 0 or time.nsec < 0 or time.nsec >= std.time.ns_per_s) {
         return error.ClockUnavailable;
     }
-    return @as(u128, @intCast(time.seconds)) * std.time.ns_per_s +
-        @as(u128, @intCast(time.nanoseconds));
+    return @as(u128, @intCast(time.sec)) * std.time.ns_per_s +
+        @as(u128, @intCast(time.nsec));
 }
 
 test "raw errno range and signed syscall arguments stay exact" {
