@@ -29,6 +29,8 @@ does not claim to benchmark serializer implementations. Parameter IDs and echo b
 within each connection. Every response is checked for status, content type, exact body,
 Content-Length framing and persistent connection behavior, including binary and pipelined bodies.
 Framework-added headers can differ and are retained in the normal server path.
+Accepted TCP streams use TCP_NODELAY in all three servers: MOX explicitly enables it, axum
+sets it through the public `ListenerExt::tap_io` hook, and fasthttp retains Go's default.
 
 Each workload runs with 1 connection / pipeline 1, 64 connections / pipeline 1, and 64 connections /
 pipeline 16. All connections are persistent HTTP/1.1 over loopback. The Go load generator uses raw
@@ -51,6 +53,10 @@ The runner executes 5 complete rounds, shuffling scenarios and interleaving the 
 with a recorded seed. Each sample starts a new server, warms it for 2 seconds, then measures for
 at least 10 seconds. It retains every sample, including correctness errors, startup failures,
 missing data and slower results. No outlier trimming or automatic retry is used.
+Before warmup, the runner requires the new PID's executable and CPU affinity to match the
+requested server and checks that PID's socket descriptors against the benchmark listener inodes.
+MOX and axum must also emit their own READY marker. Existing or foreign listeners fail the sample;
+shutdown reaps the process and verifies that the port has no listener before another sample starts.
 
 All **12 workload/scenario pairs** must have five valid, error-free samples for all frameworks.
 For each pair MOX must exceed **both** competitors by more than 1% in median throughput, and the

@@ -208,9 +208,78 @@ def report(
     return passed
 
 
+def listener_inodes() -> set[str]:
+    """Find every TCP listener on the benchmark port in this network namespace."""
+    inodes = set()
+    for protocol in ("tcp", "tcp6"):
+        table = Path(f"/proc/net/{protocol}")
+        if protocol == "tcp6" and not table.exists():
+            continue
+        for row in table.read_text().splitlines()[1:]:
+            fields = row.split()
+            if fields[3] == "0A" and int(fields[1].rsplit(":", 1)[1], 16) == 8080:
+                inodes.add(fields[9])
+    return inodes
+
+
+def server_state(pid: int) -> dict:
+    """Read the child after exec, retaining enough evidence to identify its listener."""
+    # Snapshot the table first: a newly opened listener must not be compared with
+    # an older fd list taken before that listener existed.
+    listeners = listener_inodes()
+    descriptors = {}
+    for descriptor in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            descriptors[descriptor.name] = os.readlink(descriptor)
+        except FileNotFoundError:
+            pass
+    return {
+        "pid": pid,
+        "executable": os.readlink(f"/proc/{pid}/exe"),
+        "cpu_affinity": sorted(os.sched_getaffinity(pid)),
+        "descriptors": descriptors,
+        "listener_inodes": sorted(listeners),
+    }
+
+
+def owns_listeners(state: dict) -> bool:
+    listeners = set(state["listener_inodes"])
+    sockets = {
+        target[len("socket:[") : -1]
+        for target in state["descriptors"].values()
+        if target.startswith("socket:[") and target.endswith("]")
+    }
+    return bool(listeners) and listeners <= sockets
+
+
+def stop_server(process) -> None:
+    # Always reap before another sample can start, including an already-exited child.
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=5)
+    if listener_inodes():
+        raise RuntimeError("Benchmark listener remains after server exit")
+
+
 @contextlib.contextmanager
 def server(binary: Path, framework: str, cpu: int, directory: Path):
-    with (directory / "server.log").open("w") as log:
+    # Never connect to, replace or silently reuse a listener left by another sample.
+    if listener_inodes():
+        raise RuntimeError("Benchmark port 8080 already has a listener before startup")
+    binary = binary.resolve()
+    ready_marker = {"mox": "READY backend=uring", "axum": "READY axum"}.get(framework)
+    log_path = directory / "server.log"
+    with log_path.open("w") as log:
         process = subprocess.Popen(
             ["taskset", "-c", str(cpu), str(binary)],
             stdout=log,
@@ -223,44 +292,34 @@ def server(binary: Path, framework: str, cpu: int, directory: Path):
             while True:
                 if process.poll() is not None:
                     raise RuntimeError(f"{framework} exited: {process.returncode}")
-                try:
-                    with socket.create_connection(("127.0.0.1", 8080), timeout=0.2):
-                        break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(f"{framework} startup timeout")
-                    time.sleep(0.05)
-            # Record actual affinity and live io_uring descriptors, outside timing.
-            descriptors = {}
-            for descriptor in Path(f"/proc/{process.pid}/fd").iterdir():
-                try:
-                    descriptors[descriptor.name] = os.readlink(descriptor)
-                except FileNotFoundError:
-                    pass
-            (directory / "server-state.json").write_text(
-                json.dumps(
-                    {
-                        "pid": process.pid,
-                        "cpu_affinity": sorted(os.sched_getaffinity(process.pid)),
-                        "descriptors": descriptors,
-                    },
-                    indent=2,
+                state = server_state(process.pid)
+                state["ready_marker"] = ready_marker is None or ready_marker in (
+                    log_path.read_text().splitlines()
                 )
-            )
-            if framework == "mox":
-                if "backend=uring" not in (directory / "server.log").read_text():
-                    raise RuntimeError("MOX did not report the forced io_uring backend")
-                if not any("io_uring" in target for target in descriptors.values()):
-                    raise RuntimeError("MOX has no live io_uring file descriptor")
+                (directory / "server-state.json").write_text(json.dumps(state, indent=2))
+                # Popen initially exposes taskset, which still has the client's affinity.
+                # A successful connection alone could instead belong to a stale server.
+                executed = state["executable"] == str(binary)
+                if executed and state["cpu_affinity"] != [cpu]:
+                    raise RuntimeError(f"{framework} has incorrect CPU affinity: {state}")
+                if state["listener_inodes"] and not owns_listeners(state):
+                    raise RuntimeError(f"Benchmark listener is not owned by new PID: {state}")
+                if executed and state["ready_marker"] and owns_listeners(state):
+                    if framework == "mox" and not any(
+                        "io_uring" in target for target in state["descriptors"].values()
+                    ):
+                        raise RuntimeError("MOX has no live io_uring file descriptor")
+                    with socket.create_connection(("127.0.0.1", 8080), timeout=0.2):
+                        pass
+                    if process.poll() is not None:
+                        raise RuntimeError(f"{framework} exited during readiness check")
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"{framework} startup timeout: {state}")
+                time.sleep(0.05)
             yield process
         finally:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+            stop_server(process)
 
 
 def load(

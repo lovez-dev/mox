@@ -5,6 +5,7 @@ use axum::{
     extract::Path,
     http::header::CONTENT_TYPE,
     routing::{get, post},
+    serve::ListenerExt,
 };
 
 async fn plain() -> ([(axum::http::HeaderName, &'static str); 1], &'static str) {
@@ -38,6 +39,10 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
         .await
         .unwrap();
+    // Match MOX and fasthttp: disable Nagle on every accepted stream.
+    let listener = listener.tap_io(|stream| {
+        stream.set_nodelay(true).expect("set TCP_NODELAY");
+    });
     println!("READY axum");
     axum::serve(listener, app).await.unwrap();
 }

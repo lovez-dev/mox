@@ -1,11 +1,12 @@
 """Deterministic gate tests use synthetic samples; they execute no performance traffic."""
 
+import contextlib
 import importlib.util
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SPEC = importlib.util.spec_from_file_location(
     "http_performance", Path(__file__).with_name("run.py")
@@ -103,6 +104,239 @@ class GateTests(unittest.TestCase):
             if row["framework"] == "mox":
                 row["requests_per_second"] = rates[row["round"]]
         self.assertFalse(self.check_gate(rows))
+
+
+class ServerReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+        self.binary = (self.directory / "mox-bench-axum").resolve()
+        self.process = Mock(pid=4321, returncode=0)
+        self.process.poll.return_value = None
+        self.process.wait.return_value = 0
+
+    def state(self, *, executable=None, affinity=None, listeners=("123",), ring=False):
+        descriptors = {"3": "socket:[123]"}
+        if ring:
+            descriptors["4"] = "anon_inode:[io_uring]"
+        return {
+            "pid": self.process.pid,
+            "executable": executable or str(self.binary),
+            "cpu_affinity": [0] if affinity is None else affinity,
+            "descriptors": descriptors,
+            "listener_inodes": list(listeners),
+        }
+
+    @contextlib.contextmanager
+    def harness(self, states, marker="READY axum\n", listeners=None):
+        snapshots = iter(states)
+        last_state = states[-1]
+        clock = iter(range(100))
+
+        def start(*args, **kwargs):
+            kwargs["stdout"].write(marker)
+            kwargs["stdout"].flush()
+            return self.process
+
+        with (
+            patch.object(RUNNER, "listener_inodes", return_value=set()) as listener_check,
+            patch.object(
+                RUNNER, "server_state", side_effect=lambda _: dict(next(snapshots, last_state))
+            ) as state_check,
+            patch.object(RUNNER.subprocess, "Popen", side_effect=start) as spawn,
+            patch.object(RUNNER.socket, "create_connection") as connect,
+            patch.object(RUNNER.os, "killpg", create=True) as kill,
+            patch.object(RUNNER.signal, "SIGKILL", 9, create=True),
+            patch.object(RUNNER.time, "sleep"),
+            patch.object(RUNNER.time, "monotonic", side_effect=lambda: next(clock)),
+        ):
+            if listeners is not None:
+                listener_check.side_effect = listeners
+            yield spawn, connect, state_check, kill
+
+    def test_waits_for_exec_affinity_and_own_listener_before_connecting(self):
+        states = [
+            self.state(executable="/usr/bin/taskset", affinity=[1, 3], listeners=()),
+            self.state(listeners=()),
+            self.state(),
+        ]
+        with self.harness(states) as (spawn, connect, snapshot, kill):
+            with RUNNER.server(self.binary, "axum", 0, self.directory) as process:
+                self.assertIs(process, self.process)
+                self.assertEqual(snapshot.call_count, 3)
+                connect.assert_called_once_with(("127.0.0.1", 8080), timeout=0.2)
+                artifact = json.loads((self.directory / "server-state.json").read_text())
+                self.assertEqual(artifact["executable"], str(self.binary))
+                self.assertEqual(artifact["cpu_affinity"], [0])
+                self.assertEqual(artifact["listener_inodes"], ["123"])
+                self.assertTrue(artifact["ready_marker"])
+            spawn.assert_called_once()
+            kill.assert_called_once_with(self.process.pid, RUNNER.signal.SIGTERM)
+            self.process.wait.assert_called_once_with(timeout=5)
+
+    def test_existing_listener_fails_without_launch_or_connection(self):
+        with self.harness([self.state()], listeners=[{"old"}]) as (spawn, connect, _, _):
+            with self.assertRaisesRegex(RuntimeError, "before startup"):
+                with RUNNER.server(self.binary, "axum", 0, self.directory):
+                    self.fail("Stale server must not be accepted")
+            spawn.assert_not_called()
+            connect.assert_not_called()
+
+    def test_new_unowned_listener_fails_without_connection_or_retry(self):
+        with self.harness([self.state(listeners=("999",))]) as (spawn, connect, _, _):
+            with self.assertRaisesRegex(RuntimeError, "not owned by new PID"):
+                with RUNNER.server(self.binary, "axum", 0, self.directory):
+                    self.fail("Foreign listener must not be accepted")
+            spawn.assert_called_once()
+            connect.assert_not_called()
+            self.process.wait.assert_called_once_with(timeout=5)
+
+    def test_executed_server_with_wrong_affinity_fails(self):
+        with self.harness([self.state(affinity=[1, 3])]) as (spawn, connect, _, _):
+            with self.assertRaisesRegex(RuntimeError, "incorrect CPU affinity"):
+                with RUNNER.server(self.binary, "axum", 0, self.directory):
+                    self.fail("Wrong affinity must not be accepted")
+            spawn.assert_called_once()
+            connect.assert_not_called()
+
+    def test_marker_without_matching_executable_cannot_pass(self):
+        state = self.state(executable="/usr/bin/taskset", listeners=())
+        with self.harness([state]) as (spawn, connect, _, _):
+            with self.assertRaisesRegex(RuntimeError, "startup timeout"):
+                with RUNNER.server(self.binary, "axum", 0, self.directory):
+                    self.fail("Wrapper must not be accepted")
+            spawn.assert_called_once()
+            connect.assert_not_called()
+
+    def test_waits_for_marker_from_current_process_before_connecting(self):
+        with self.harness([self.state()], marker="") as (_, connect, snapshot, _):
+            def snapshot_with_marker(_):
+                if snapshot.call_count == 2:
+                    (self.directory / "server.log").write_text("READY axum\n")
+                return self.state()
+
+            snapshot.side_effect = snapshot_with_marker
+            with RUNNER.server(self.binary, "axum", 0, self.directory):
+                self.assertEqual(snapshot.call_count, 2)
+                connect.assert_called_once()
+
+    def test_readiness_connection_failure_fails_without_restarting(self):
+        with self.harness([self.state()]) as (spawn, connect, _, _):
+            connect.side_effect = ConnectionRefusedError("listener closed")
+            with self.assertRaisesRegex(ConnectionRefusedError, "listener closed"):
+                with RUNNER.server(self.binary, "axum", 0, self.directory):
+                    self.fail("Failed readiness must not be accepted")
+            spawn.assert_called_once()
+            connect.assert_called_once()
+            self.process.wait.assert_called_once_with(timeout=5)
+
+    def test_owned_listener_without_expected_marker_cannot_pass(self):
+        for marker in ("", "READY another-framework\n", "prefix READY axum\n"):
+            with self.subTest(marker=marker), self.harness([self.state()], marker) as mocks:
+                with self.assertRaisesRegex(RuntimeError, "startup timeout"):
+                    with RUNNER.server(self.binary, "axum", 0, self.directory):
+                        self.fail("Missing readiness marker must not be accepted")
+                mocks[0].assert_called_once()
+                mocks[1].assert_not_called()
+
+    def test_fasthttp_requires_own_listener_without_a_log_marker(self):
+        with self.harness([self.state()], marker="") as (_, connect, _, _):
+            with RUNNER.server(self.binary, "fasthttp", 0, self.directory):
+                connect.assert_called_once()
+
+    def test_mox_requires_both_ready_marker_and_live_ring(self):
+        for ring in (False, True):
+            with self.subTest(ring=ring):
+                state = self.state(ring=ring)
+                with self.harness([state], "READY backend=uring\n") as mocks:
+                    if ring:
+                        with RUNNER.server(self.binary, "mox", 0, self.directory):
+                            mocks[1].assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "no live io_uring"):
+                            with RUNNER.server(self.binary, "mox", 0, self.directory):
+                                self.fail("MOX without live ring must not be accepted")
+                        mocks[1].assert_not_called()
+
+    def test_child_exit_is_reaped_without_connection_or_restart(self):
+        self.process.poll.return_value = 1
+        self.process.returncode = 1
+        with self.harness([self.state()]) as (spawn, connect, _, kill):
+            with self.assertRaisesRegex(RuntimeError, "exited: 1"):
+                with RUNNER.server(self.binary, "axum", 0, self.directory):
+                    self.fail("Exited child must not be accepted")
+            spawn.assert_called_once()
+            connect.assert_not_called()
+            kill.assert_not_called()
+            self.process.wait.assert_called_once_with(timeout=5)
+
+    def test_shutdown_waits_for_kill_before_checking_listener_release(self):
+        self.process.wait.side_effect = [RUNNER.subprocess.TimeoutExpired("server", 5), 0]
+        with self.harness([self.state()]) as (_, _, _, kill):
+            with RUNNER.server(self.binary, "axum", 0, self.directory):
+                pass
+            self.assertEqual(
+                [call.args for call in kill.call_args_list],
+                [
+                    (self.process.pid, RUNNER.signal.SIGTERM),
+                    (self.process.pid, RUNNER.signal.SIGKILL),
+                ],
+            )
+            self.assertEqual(self.process.wait.call_count, 2)
+
+    def test_listener_remaining_after_reap_fails_sample(self):
+        with self.harness([self.state()], listeners=[set(), {"999"}]):
+            with self.assertRaisesRegex(RuntimeError, "remains after server exit"):
+                with RUNNER.server(self.binary, "axum", 0, self.directory):
+                    pass
+            self.process.wait.assert_called_once_with(timeout=5)
+
+
+class ProcStateTests(unittest.TestCase):
+    def test_listener_table_checks_ipv4_ipv6_and_ignores_nonlisteners(self):
+        header = "sl local_address rem_address st tx_queue rx_queue tr retrnsmt uid inode\n"
+        rows = {
+            "/proc/net/tcp": header
+            + "0: 0100007F:1F90 0:0 0A 0:0 00:0 0 1000 0 123\n"
+            + "1: 0100007F:1F90 0:0 01 0:0 00:0 0 1000 0 456\n"
+            + "2: 0100007F:1F91 0:0 0A 0:0 00:0 0 1000 0 789\n",
+            "/proc/net/tcp6": header
+            + "0: 00000000000000000000000000000000:1F90 0:0 0A 0:0 00:0 0 1000 0 999\n",
+        }
+        with (
+            patch.object(Path, "exists", return_value=True),
+            patch.object(
+                Path,
+                "read_text",
+                autospec=True,
+                side_effect=lambda path: rows[path.as_posix()],
+            ),
+        ):
+            self.assertEqual(RUNNER.listener_inodes(), {"123", "999"})
+
+    def test_listener_is_snapshotted_before_process_descriptors(self):
+        events = []
+        descriptor = Path("/proc/4321/fd/3")
+
+        def listeners():
+            events.append("listeners")
+            return {"123"}
+
+        def descriptors(_):
+            events.append("descriptors")
+            return iter([descriptor])
+
+        with (
+            patch.object(RUNNER, "listener_inodes", side_effect=listeners),
+            patch.object(Path, "iterdir", autospec=True, side_effect=descriptors),
+            patch.object(RUNNER.os, "readlink", side_effect=["socket:[123]", "/bin/server"]),
+            patch.object(RUNNER.os, "sched_getaffinity", return_value={0}, create=True),
+        ):
+            state = RUNNER.server_state(4321)
+        self.assertEqual(events, ["listeners", "descriptors"])
+        self.assertEqual(state["executable"], "/bin/server")
+        self.assertTrue(RUNNER.owns_listeners(state))
 
 
 if __name__ == "__main__":
