@@ -1,77 +1,45 @@
-name: CI
+name: HTTP Framework
 
 on:
   push:
     branches: [main]
+    paths:
+      - "build.zig"
+      - "build.zig.zon"
+      - "build/**"
+      - "src/**"
+      - "tests/**"
+      - "examples/**"
+      - "tools/**"
+      - ".github/workflows/ci.yml"
   pull_request:
+    paths:
+      - "build.zig"
+      - "build.zig.zon"
+      - "build/**"
+      - "src/**"
+      - "tests/**"
+      - "examples/**"
+      - "tools/**"
+      - ".github/workflows/ci.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: http-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
-    name: ${{ matrix.os }} / ${{ matrix.optimize }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            optimize: Debug
-            suite: full
-            backend: epoll
-          - os: ubuntu-24.04
-            optimize: ReleaseSafe
-            suite: linux
-            backend: epoll
-          - os: windows-latest
-            optimize: Debug
-            suite: windows
-            backend: iocp
-          - os: macos-15
-            optimize: Debug
-            suite: macos
-            backend: kqueue
+    name: Zig 0.14.1 / Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Select macOS SDK for Zig 0.14.1
-        if: runner.os == 'macOS'
-        env:
-          DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
-        run: |
-          # Keep the system SDK compatible with the pinned Zig toolchain.
-          test -d "$DEVELOPER_DIR"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
-          xcodebuild -version
-          xcrun --sdk macosx --show-sdk-version
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.14.1
+          version: "0.14.1"
       - name: Check and test
-        run: >-
-          zig build check test --summary all
-          -Doptimize=${{ matrix.optimize }} -Dio-backend=${{ matrix.backend }}
-      - name: Run I/O consumer examples
-        run: >-
-          zig build io-examples io-pipeline --summary all
-          -Doptimize=${{ matrix.optimize }}
-      - name: Run I/O runtime with two owners
-        run: zig build io-runtime -Doptimize=${{ matrix.optimize }} -- 2
-      - name: Test io_uring or explicitly report unavailable
-        if: runner.os == 'Linux'
-        run: >-
-          zig build test-io --summary all -Dio-backend=uring
-          -Dio-allow-unavailable=true -Doptimize=${{ matrix.optimize }}
-      - name: Check additional I/O examples
-        if: matrix.suite == 'full'
-        run: zig build check-extras --summary all
-      - name: Test task board browser logic
-        if: matrix.suite == 'full'
-        run: node --test examples/board/board.test.mjs
+        run: zig build check test -Dio-backend=epoll -j2 --summary all

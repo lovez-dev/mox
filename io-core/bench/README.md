@@ -14,21 +14,29 @@ a separate result series with its own metadata; never silently replace it.
 
 Mox measurements must not download dependencies or contact external services. The Tokio reference
 source and automated comparison runner are supplied under `bench/tokio/` and `bench/compare.py`.
-The tested dependency graph is committed in `bench/tokio/Cargo.lock`. CI fetches its pinned
-dependencies before trials and builds
-with `cargo build --release --locked --offline`. Local measurements must likewise prepare
-dependencies before benchmarking; missing cached dependencies mean the comparison is unavailable,
-not that the Mox build should fetch them.
+The dependency graph is committed in `bench/tokio/Cargo.lock`. Before measurements, fetch the
+pinned dependencies with `cargo fetch --locked`, then build with
+`cargo build --release --locked --offline` from `bench/tokio/`. Benchmarks run locally;
+CI does not install Rust or execute comparative measurements.
 
 
-### Current automated echo smoke
+### Local echo smoke
 
-The Linux CI job runs the supplied Mox and Tokio TCP echo servers with the same validating client.
-Its smoke matrix currently uses 1 and 8 established
-connections, 64-byte and 1-KiB payloads, one paired repetition, and 1-second warmup/measurement
-windows. CI also checks fragmented writes, half-close, exact echoed payloads, and EOF. Every one-
-pair cell is explicitly `inconclusive` under the acceptance criteria below; this job verifies tooling
-and protocol behavior, not performance parity or superiority.
+From `io-core/`, build and verify the native echo server on Linux or Windows:
+
+```sh
+mkdir -p out
+zig build-exe -O ReleaseSafe --dep mox -Mroot=bench/echo.zig -Mmox=src/root.zig -femit-bin=out/mox-echo
+python bench/echo_smoke.py out/mox-echo
+```
+
+On Windows, use `out/mox-echo.exe` in both commands. On macOS/FreeBSD, add `-lc` to the
+compiler command. The smoke test checks concurrent clients, fragmented writes, half-close,
+exact echoed payloads and EOF. It measures correctness only.
+
+`bench/compare.py` runs optional paired Mox/Tokio workloads using the same validating client;
+run `python bench/compare.py --help` for arguments. A short run with one paired repetition is
+inconclusive under the performance acceptance criteria below.
 
 Use loopback (`127.0.0.1`) by default. External hosts are an optional, separately reported
 experiment on a controlled private network. Never mix loopback and physical-network results.

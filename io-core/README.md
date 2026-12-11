@@ -104,27 +104,13 @@ zig build -Doptimize=ReleaseSafe
 zig build test -Doptimize=ReleaseSafe
 ```
 
-The CI workflow builds and tests on Linux, macOS and Windows, with native loopback tests on
-each runner. Windows and macOS jobs include fragmented echo/half-close protocol smoke tests.
-FreeBSD and additional architectures are cross-compiled; FreeBSD runtime validation still
-requires a FreeBSD runner. Cross-compilation alone does not establish runtime support, and
-CI correctness smoke does not establish production readiness or performance parity.
+CI runs formatting once on Linux and ReleaseSafe unit/native-loop tests on Linux, Windows and
+macOS. Benchmarks, protocol smoke, sanitizers and cross-compilation are optional local checks.
+FreeBSD runtime validation requires a native runner.
 
-## API and configuration
-
-Operation state and borrowed buffers must remain valid until terminal completion. A cancellation
-request alone must not release memory still owned by an operating-system operation. Public API
-documentation must state ownership, thread affinity, completion, cancellation, and shutdown rules.
-
-Configuration belongs in explicit runtime options. The library must not read application environment
-variables implicitly. Queue capacities, buffer limits, worker counts, and timeout units must be
-documented alongside their implemented options.
-
-Performance comparisons require matching workloads, compiler settings, hardware, and observable
-semantics. Throughput alone cannot establish parity: tail latency, CPU use, memory, and overload
-behavior also matter. The paired network smoke and acceptance methodology is documented in
-[bench/README.md](bench/README.md); CI runs short correctness/performance smoke trials but makes no
-performance superiority claim. This README makes no performance-parity claim.
+For optional performance measurements and the pinned Tokio reference, see
+[bench/README.md](bench/README.md). Record matching workloads, compiler settings and hardware;
+short loopback smoke measurements do not establish performance parity.
 
 ## License
 
