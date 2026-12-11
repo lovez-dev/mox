@@ -63,7 +63,7 @@ pub const ProbeOp = extern struct {
     reserved2: u32 = 0,
 };
 
-/// The kernel fills at most 64 operations. Only the six named opcodes are required.
+/// The kernel fills at most 64 operations. The named TCP and wake opcodes are required.
 pub const Probe = extern struct {
     last: u8 = 0,
     length: u8 = 0,
@@ -85,6 +85,7 @@ pub const op_nop: u8 = 0;
 pub const op_poll_add: u8 = 6;
 pub const op_accept: u8 = 13;
 pub const op_async_cancel: u8 = 14;
+pub const op_connect: u8 = 16;
 pub const op_send: u8 = 26;
 pub const op_recv: u8 = 27;
 

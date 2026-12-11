@@ -75,7 +75,7 @@ const EpollEvent = extern struct {
     events: u32 align(if (builtin.cpu.arch == .x86_64) 1 else 4),
     data: u64 align(if (builtin.cpu.arch == .x86_64) 1 else 8),
 };
-const SockLen = u32;
+pub const SockLen = u32;
 const SockAddr4 = extern struct {
     family: u16 = af_inet,
     port: u16,
@@ -89,11 +89,11 @@ const SockAddr6 = extern struct {
     address: [16]u8,
     scope: u32,
 };
-const SockStorage = extern struct {
+pub const SockStorage = extern struct {
     family: u16 align(8) = 0,
     padding: [126]u8 = @splat(0),
 };
-const Encoded = struct { storage: SockStorage, len: SockLen };
+pub const Encoded = struct { storage: SockStorage, len: SockLen };
 const Timespec = extern struct { seconds: i64, nanoseconds: i64 };
 
 const af_inet = 2;
@@ -402,7 +402,7 @@ comptime {
     std.debug.assert(@offsetOf(EpollEvent, "data") == (if (packed_event) @as(usize, 4) else 8));
 }
 
-fn mapSocketError(code: i32) SocketError {
+pub fn mapSocketError(code: i32) SocketError {
     return switch (code) {
         errno_codes.again => error.WouldBlock,
         errno_codes.intr => error.Interrupted,
@@ -431,7 +431,7 @@ fn mapSocketError(code: i32) SocketError {
     };
 }
 
-fn mapAcceptError(code: i32) SocketError {
+pub fn mapAcceptError(code: i32) SocketError {
     return switch (code) {
         errno_codes.netdown,
         errno_codes.netunreach,
@@ -484,7 +484,7 @@ fn pollResult(raw: isize) PollError!usize {
     return @intCast(raw);
 }
 
-fn encode(address: Address) Encoded {
+pub fn encode(address: Address) Encoded {
     var encoded: Encoded = .{ .storage = .{}, .len = 0 };
     switch (address) {
         .ip4 => |ip| {
@@ -509,7 +509,7 @@ fn encode(address: Address) Encoded {
     return encoded;
 }
 
-fn decode(storage: *const SockStorage, len: SockLen) SocketError!Address {
+pub fn decode(storage: *const SockStorage, len: SockLen) SocketError!Address {
     if (len < @sizeOf(u16) or len > 128) {
         return error.InvalidAddress;
     }

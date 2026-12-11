@@ -27,9 +27,12 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: "0.17.1"
+      - name: Enable Linux io_uring
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.io_uring_disabled=0
       - name: Check formatting
         if: runner.os == 'Linux'
-        run: zig fmt --check build.zig build.zig.zon build src tools examples tests io-core
+        run: zig fmt --check build.zig build.zig.zon build src tools examples tests io-core bench
       - name: Check and test HTTP framework
         run: zig build check test http-smoke-server -Doptimize=ReleaseSafe -j2 --summary all
       - uses: actions/setup-python@v5

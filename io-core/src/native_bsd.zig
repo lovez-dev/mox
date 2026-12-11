@@ -960,10 +960,31 @@ fn nextTestCompletion(loop: *Loop) !Completion {
     return error.MissingCompletion;
 }
 
+// Failure cleanup runs before deinit so resource assertions cannot hide the test's
+// original error. Successful tests must still close and release everything explicitly.
+fn cleanupFailedTestLoop(loop: *Loop) void {
+    if (comptime !is_supported) return;
+    for (loop.sockets, 0..) |slot, index| {
+        switch (slot.state) {
+            .connecting => loop.cancel(slot.connect_operation.?) catch {},
+            .listener, .stream => loop.close(loop.handleFor(@intCast(index))) catch {},
+            else => {},
+        }
+    }
+    while (loop.takeCompleted() catch null) |completion| {
+        loop.release(completion.id) catch {};
+    }
+    for (loop.operation_meta) |meta| {
+        if (meta.id) |id| {
+            if (!meta.pending) loop.release(id) catch {};
+        }
+    }
+}
+
 const TestPair = struct { listener: Listener, client: Stream, server: Stream };
 
 fn testPair(loop: *Loop) !TestPair {
-    const listener = try loop.listen(.{ .ip4 = .loopback(0) }, .{});
+    const listener = try loop.listen(.{ .ip4 = .loopback(0) }, .{ .reuse_address = false });
     const accept_id = try loop.submitAccept(listener, 11);
     const connect_id = try loop.submitConnect(try loop.localAddress(listener), 12);
     var client: ?Stream = null;
@@ -1109,6 +1130,7 @@ test "BSD failed connect and pending connect cancellation recycle private socket
         .event_batch = 1,
     });
     defer loop.deinit() catch unreachable;
+    errdefer cleanupFailedTestLoop(&loop);
     const listener = try loop.listen(.{ .ip4 = .loopback(0) }, .{});
     const address = try loop.localAddress(listener);
     // A loopback connect commonly stays pending until writable readiness. Immediate
@@ -1128,18 +1150,47 @@ test "BSD failed connect and pending connect cancellation recycle private socket
     try loop.release(completion.id);
     try loop.close(listener);
 
-    // Keep the port reserved without listening so no unrelated listener can claim it.
-    var bound = try bsd_tcp.createSocket(.ip4);
-    defer bsd_tcp.close(&bound) catch unreachable;
-    try bsd_tcp.bind(bound, .{ .ip4 = .loopback(0) });
-    const failed_id = try loop.submitConnect(try bsd_tcp.localAddress(bound), 42);
-    const failed = try nextTestCompletion(&loop);
-    try std.testing.expectEqual(failed_id, failed.id);
-    try std.testing.expectEqual(error.ConnectionRefused, failed.result.failure);
-    try std.testing.expectError(error.CapacityExceeded, loop.submitConnect(address, 0));
-    try loop.release(failed.id);
-    const recycled = try loop.listen(.{ .ip4 = .loopback(0) }, .{});
-    try loop.close(recycled);
+    // An established connection reserves the port without a listening PCB. Darwin
+    // drops SYNs for bound, unconnected sockets instead of refusing them. Keeping
+    // both connected endpoints alive also prevents an ephemeral-port reuse race.
+    var fixture = try Loop.init(std.testing.allocator, .{
+        .max_sockets = 3,
+        .max_operations = 2,
+        .event_batch = 1,
+    });
+    defer fixture.deinit() catch unreachable;
+    errdefer cleanupFailedTestLoop(&fixture);
+    const pair = try testPair(&fixture);
+    defer fixture.close(pair.client) catch unreachable;
+    defer fixture.close(pair.server) catch unreachable;
+    const refused_address = try fixture.localAddress(pair.listener);
+    try fixture.close(pair.listener);
+
+    var probe = try bsd_tcp.createSocket(.ip4);
+    defer bsd_tcp.close(&probe) catch unreachable;
+    try std.testing.expectError(error.AddressInUse, bsd_tcp.bind(probe, refused_address));
+
+    for (0..4) |attempt| {
+        const user_data = 42 + attempt;
+        const failed_id = try loop.submitConnect(refused_address, user_data);
+        const failed = try nextTestCompletion(&loop);
+        try std.testing.expectEqual(failed_id, failed.id);
+        try std.testing.expectEqual(user_data, failed.user_data);
+        switch (failed.result) {
+            .failure => |err| try std.testing.expectEqual(error.ConnectionRefused, err),
+            else => return error.UnexpectedResult,
+        }
+        try std.testing.expectError(error.InvalidHandle, loop.cancel(failed.id));
+        try std.testing.expectError(error.CapacityExceeded, loop.submitConnect(address, 0));
+
+        // Failure returns socket capacity before the operation completion is released.
+        const first = try loop.listen(.{ .ip4 = .loopback(0) }, .{});
+        const second = try loop.listen(.{ .ip4 = .loopback(0) }, .{});
+        try loop.close(first);
+        try loop.close(second);
+        try loop.release(failed.id);
+        try std.testing.expectEqual(@as(?Completion, null), try loop.takeCompleted());
+    }
 }
 
 test "BSD stale readiness cannot complete an operation on a recycled socket slot" {

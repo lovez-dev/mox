@@ -26,7 +26,7 @@ pub const CloseMode = values.CloseMode;
 pub const Completion = values.Completion;
 
 /// Selection is resolved once during initialization; explicit backends never fall back.
-pub const Backend = enum { auto, iocp, epoll, kqueue };
+pub const Backend = enum { auto, iocp, uring, epoll, kqueue };
 
 pub const BackendInfo = struct {
     selected: Backend,

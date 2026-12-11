@@ -1,6 +1,6 @@
 //! Cross-platform public facade for the bounded native TCP loop.
 //!
-//! Linux uses epoll, Windows uses IOCP, and supported BSD targets use kqueue.
+//! Linux uses io_uring, Windows uses IOCP, and supported BSD targets use kqueue.
 //! The backends share operation and handle lifetimes and active-connect APIs,
 //! but expose platform-specific errors. Other targets return Unsupported.
 
@@ -8,7 +8,7 @@ const builtin = @import("builtin");
 const bsd = @import("native_bsd.zig");
 const selected = switch (builtin.os.tag) {
     .windows => @import("windows_loop.zig"),
-    .linux => @import("native_linux.zig"),
+    .linux => @import("native_uring.zig"),
     else => bsd,
 };
 

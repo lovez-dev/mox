@@ -16,6 +16,7 @@ const test_sources = [_][]const u8{
     "src/operation.zig",
     "src/backends/linux_tcp.zig",
     "src/native_linux.zig",
+    "src/native_uring.zig",
     "src/native_bsd.zig",
     "src/native.zig",
     "src/windows_loop.zig",

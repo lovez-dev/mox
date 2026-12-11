@@ -109,6 +109,14 @@ pub fn build(b: *std.Build) void {
         &b.addInstallArtifact(smoke, .{}).step,
     );
     check.dependOn(&smoke.step);
+
+    const http_bench = b.addExecutable(.{
+        .name = "mox-bench-mox",
+        .root_module = consumerModule(b, "bench/http/mox.zig", mox, target, optimize),
+    });
+    b.step("http-bench-server", "Build the HTTP benchmark server for GitHub Actions").dependOn(
+        &b.addInstallArtifact(http_bench, .{}).step,
+    );
 }
 
 fn runTests(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {

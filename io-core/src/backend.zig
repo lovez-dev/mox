@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const epoll = @import("backends/epoll.zig");
+const uring = @import("backends/io_uring.zig");
 const iocp = @import("backends/iocp.zig");
 const kqueue = @import("backends/kqueue.zig");
 
@@ -67,7 +68,7 @@ pub const SelectionError = error{
 };
 
 /// Desired native poller for the compilation target. This is not a running backend.
-/// Linux defaults conservatively to epoll; uring requires an explicit selection.
+/// Linux defaults to io_uring; epoll remains available only by explicit selection.
 /// Darwin uses Mox's kqueue policy, irrespective of std.Io's own implementation choice.
 pub const native_kind: BackendKind = defaultForOs(builtin.os.tag);
 
@@ -90,7 +91,8 @@ pub fn compileTimeSupported(kind: BackendKind) bool {
 /// initialization succeeds, optional kernel features exist, or I/O is runtime-integrated.
 pub fn capabilities(kind: BackendKind) Capabilities {
     const implementation_available = switch (kind) {
-        .unsupported, .uring => false,
+        .unsupported => false,
+        .uring => uring.is_supported,
         .epoll => epoll.is_supported,
         .kqueue => kqueue.is_supported,
         .iocp => iocp.supported,
@@ -102,12 +104,15 @@ pub fn capabilities(kind: BackendKind) Capabilities {
             .epoll, .kqueue => .readiness,
             .uring, .iocp => .completion,
         },
+        .cancellation = if (kind == .uring) .best_effort else .unsupported,
+        .batch_submission = kind == .uring,
+        .batch_completion = kind == .uring,
     };
 }
 
 fn defaultForOs(os_tag: std.Target.Os.Tag) BackendKind {
     return switch (os_tag) {
-        .linux => .epoll,
+        .linux => .uring,
         .windows => .iocp,
         .macos, .ios, .maccatalyst, .tvos, .visionos, .watchos => .kqueue,
         .freebsd, .openbsd, .netbsd, .dragonfly => .kqueue,
@@ -141,8 +146,8 @@ fn chooseForOs(os_tag: std.Target.Os.Tag, options: SelectOptions) SelectionError
     return kind;
 }
 
-test "Linux defaults to epoll and permits explicitly forced uring" {
-    try std.testing.expectEqual(BackendKind.epoll, try chooseForOs(.linux, .{}));
+test "Linux defaults to uring and permits explicitly forced epoll" {
+    try std.testing.expectEqual(BackendKind.uring, try chooseForOs(.linux, .{}));
     try std.testing.expectEqual(
         BackendKind.uring,
         try chooseForOs(.linux, .{ .forced = .uring }),
@@ -218,10 +223,17 @@ test "unsupported targets fail including forced selections" {
 }
 
 test "implemented backend selection requires compiled poller code" {
-    try std.testing.expectError(
-        error.BackendNotImplemented,
-        chooseForOs(.linux, .{ .forced = .uring, .require_implemented = true }),
-    );
+    if (uring.is_supported) {
+        try std.testing.expectEqual(BackendKind.uring, try chooseForOs(.linux, .{
+            .forced = .uring,
+            .require_implemented = true,
+        }));
+    } else {
+        try std.testing.expectError(error.BackendNotImplemented, chooseForOs(.linux, .{
+            .forced = .uring,
+            .require_implemented = true,
+        }));
+    }
     if (capabilities(native_kind).implemented) {
         try std.testing.expectEqual(native_kind, try choose(.{ .require_implemented = true }));
     } else {
@@ -245,7 +257,16 @@ test "capabilities report compiled pollers without overstating integration" {
         Capabilities{ .implemented = kqueue.is_supported, .model = .readiness },
         capabilities(.kqueue),
     );
-    try std.testing.expectEqualDeep(Capabilities{ .model = .completion }, capabilities(.uring));
+    try std.testing.expectEqualDeep(
+        Capabilities{
+            .implemented = uring.is_supported,
+            .model = .completion,
+            .cancellation = .best_effort,
+            .batch_submission = true,
+            .batch_completion = true,
+        },
+        capabilities(.uring),
+    );
     try std.testing.expectEqualDeep(
         Capabilities{ .implemented = iocp.supported, .model = .completion },
         capabilities(.iocp),

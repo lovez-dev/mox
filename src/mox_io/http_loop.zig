@@ -13,6 +13,7 @@ const Error = errors.Error;
 const Executor = @import("runtime/Executor.zig");
 
 const Resource = struct {
+    next_free: u32 = t.none,
     generation: u64 = 1,
     kind: enum { free, listener, stream, file, reserved } = .free,
     socket: ?native.Socket = null,
@@ -28,8 +29,9 @@ const Resource = struct {
 };
 
 const Operation = struct {
+    next_free: u32 = t.none,
     generation: u64 = 1,
-    state: enum { free, native, worker, done } = .free,
+    state: enum { free, reserved, native, worker, done } = .free,
     request: protocol.Request = undefined,
     result: t.Completion = undefined,
     native_id: ?native.OperationId = null,
@@ -48,6 +50,15 @@ pub const Loop = struct {
     resources: []Resource = &.{},
     operations: []Operation = &.{},
     ordinary_capacity: usize = 0,
+    // Free lists contain reusable generations only. Close slots at
+    // ordinary_capacity + resource index never enter the operation free list.
+    free_resource_head: u32 = t.none,
+    free_operation_head: u32 = t.none,
+    // Owner-thread counters: closing excludes already queued close results;
+    // workers includes submitted ordinary jobs and reserved file-close jobs
+    // until finish(), even when cancellation has already been requested.
+    closing_count: usize = 0,
+    worker_pending_count: usize = 0,
     completed: []u32 = &.{},
     completed_head: usize = 0,
     completed_count: usize = 0,
@@ -68,7 +79,7 @@ pub const Loop = struct {
         }
         const selected: t.Backend = switch (builtin.os.tag) {
             .windows => .iocp,
-            .linux => .epoll,
+            .linux => .uring,
             .macos, .freebsd => .kqueue,
             else => return error.NotSupported,
         };
@@ -89,9 +100,17 @@ pub const Loop = struct {
         self.resources = try allocator.alloc(Resource, options.resources);
         errdefer allocator.free(self.resources);
         @memset(self.resources, .{});
+        for (self.resources, 0..) |*resource, index| {
+            resource.next_free = if (index + 1 < self.resources.len) @intCast(index + 1) else t.none;
+        }
+        self.free_resource_head = 0;
         self.operations = try allocator.alloc(Operation, capacity);
         errdefer allocator.free(self.operations);
         @memset(self.operations, .{});
+        for (self.operations[0..self.ordinary_capacity], 0..) |*op, index| {
+            op.next_free = if (index + 1 < self.ordinary_capacity) @intCast(index + 1) else t.none;
+        }
+        self.free_operation_head = 0;
         self.completed = try allocator.alloc(u32, capacity);
         errdefer allocator.free(self.completed);
         self.files = std.Io.Threaded.init(allocator, .{
@@ -314,6 +333,7 @@ pub const Loop = struct {
     pub fn close(self: *Loop, handle: t.Handle, options: t.CloseOptions) Error!void {
         const resource = try self.resourceFor(handle);
         resource.closing = true;
+        self.closing_count += 1;
         resource.close_options = options;
         if (options.mode == .cancel) {
             for (self.operations[0..self.ordinary_capacity], 0..) |*op, index| {
@@ -337,10 +357,12 @@ pub const Loop = struct {
             self.last_failure = hook.fire();
             return self.last_failure.?.kind;
         }
-        for (self.resources, 0..) |resource_value, index| {
-            if (resource_value.closing and !resource_value.close_queued) {
-                if (resource_value.close_options.mode == .cancel) self.closeNative(@intCast(index));
-                self.advanceClose(@intCast(index));
+        if (self.closing_count != 0) {
+            for (self.resources, 0..) |resource_value, index| {
+                if (resource_value.closing and !resource_value.close_queued) {
+                    if (resource_value.close_options.mode == .cancel) self.closeNative(@intCast(index));
+                    self.advanceClose(@intCast(index));
+                }
             }
         }
         self.expireWorkers();
@@ -370,43 +392,61 @@ pub const Loop = struct {
     }
 
     fn reserveResource(self: *Loop, kind: @FieldType(Resource, "kind")) Error!t.Handle {
-        for (self.resources, 0..) |*value, index| {
-            if (value.kind == .free and value.generation != std.math.maxInt(u64)) {
-                const generation = value.generation;
-                value.* = .{ .kind = kind, .generation = generation };
-                return .{ .index = @intCast(index), .generation = generation };
-            }
-        }
-        return error.Capacity;
+        const index = self.free_resource_head;
+        if (index == t.none) return error.Capacity;
+        const value = &self.resources[index];
+        std.debug.assert(value.kind == .free and value.generation != std.math.maxInt(u64));
+        self.free_resource_head = value.next_free;
+        const generation = value.generation;
+        value.* = .{ .kind = kind, .generation = generation };
+        return .{ .index = index, .generation = generation };
     }
 
     fn freeResource(self: *Loop, handle: t.Handle) void {
         const value = &self.resources[handle.index];
+        if (value.closing and !value.close_queued) {
+            std.debug.assert(self.closing_count != 0);
+            self.closing_count -= 1;
+        }
         value.* = .{ .generation = value.generation + 1 };
+        if (value.generation != std.math.maxInt(u64)) {
+            value.next_free = self.free_resource_head;
+            self.free_resource_head = handle.index;
+        }
     }
 
     fn reserveOperation(self: *Loop, handle: t.Handle, kind: t.Kind, options: t.SubmitOptions) Error!t.OpId {
         if (handle.index != t.none) _ = try self.resourceFor(handle);
-        for (self.operations[0..self.ordinary_capacity], 0..) |*op, index| {
-            if (op.state == .free and op.generation != std.math.maxInt(u64)) {
-                const id: t.OpId = .{ .index = @intCast(index), .generation = op.generation };
-                op.* = .{
-                    .generation = id.generation,
-                    .state = .worker,
-                    .loop = self,
-                    .request = .{ .id = id, .handle = handle, .native = 0, .kind = kind, .options = options },
-                };
-                if (handle.index != t.none) self.resources[handle.index].pending += 1;
-                return id;
-            }
+        const index = self.free_operation_head;
+        if (index == t.none) return error.Capacity;
+        const op = &self.operations[index];
+        std.debug.assert(op.state == .free and op.generation != std.math.maxInt(u64));
+        self.free_operation_head = op.next_free;
+        const id: t.OpId = .{ .index = index, .generation = op.generation };
+        op.* = .{
+            .generation = id.generation,
+            .state = .reserved,
+            .loop = self,
+            .request = .{ .id = id, .handle = handle, .native = 0, .kind = kind, .options = options },
+        };
+        if (handle.index != t.none) self.resources[handle.index].pending += 1;
+        return id;
+    }
+
+    fn recycleOperation(self: *Loop, index: u32) void {
+        const op = &self.operations[index];
+        op.state = .free;
+        if (index < self.ordinary_capacity and op.generation != std.math.maxInt(u64)) {
+            op.next_free = self.free_operation_head;
+            self.free_operation_head = index;
         }
-        return error.Capacity;
     }
 
     fn rollback(self: *Loop, id: t.OpId) void {
         const op = &self.operations[id.index];
+        std.debug.assert(op.state == .reserved);
         if (op.request.handle.index != t.none) self.resources[op.request.handle.index].pending -= 1;
-        op.state = .free;
+        self.recycleOperation(id.index);
     }
 
     fn submitWorker(self: *Loop, index: usize) Error!void {
@@ -423,8 +463,9 @@ pub const Loop = struct {
         };
         op.result.kind = op.request.kind;
         op.request = worker_request;
-        op.state = .worker;
         try self.worker_client.?.submit(&op.request);
+        op.state = .worker;
+        self.worker_pending_count += 1;
     }
 
     fn perform(raw: ?*anyopaque, _: usize) Error!usize {
@@ -488,6 +529,7 @@ pub const Loop = struct {
     }
 
     fn collectWorkers(self: *Loop) void {
+        if (self.worker_pending_count == 0) return;
         const client = if (self.worker_client) |*client| client else return;
         var events: [64]protocol.Event = undefined;
         const count = client.poll(&events);
@@ -602,6 +644,11 @@ pub const Loop = struct {
 
     fn finish(self: *Loop, index: u32, status: t.Status, err_value: ?Error, bytes: usize) void {
         const op = &self.operations[index];
+        std.debug.assert(op.state != .free and op.state != .done);
+        if (op.state == .worker) {
+            std.debug.assert(self.worker_pending_count != 0);
+            self.worker_pending_count -= 1;
+        }
         op.result = .{
             .id = if (index < self.ordinary_capacity) op.request.id else null,
             .handle = op.request.handle,
@@ -627,8 +674,8 @@ pub const Loop = struct {
             const result = op.result;
             output[count] = result;
             count += 1;
-            op.state = .free;
             op.generation += 1;
+            self.recycleOperation(index);
             if (result.kind == .close) {
                 self.freeResource(result.handle);
             } else if (result.handle.index != t.none) {
@@ -671,6 +718,7 @@ pub const Loop = struct {
         const op_index: u32 = @intCast(self.ordinary_capacity + index);
         const op = &self.operations[op_index];
         op.* = .{
+            .state = .reserved,
             .loop = self,
             .request = .{
                 .id = .{ .index = op_index, .generation = value.generation },
@@ -682,6 +730,8 @@ pub const Loop = struct {
             .file = value.file,
         };
         value.close_queued = true;
+        std.debug.assert(self.closing_count != 0);
+        self.closing_count -= 1;
         if (value.file != null) {
             self.submitWorker(op_index) catch @panic("reserved file close job lost");
         } else {
@@ -690,6 +740,7 @@ pub const Loop = struct {
     }
 
     fn expireWorkers(self: *Loop) void {
+        if (self.worker_pending_count == 0) return;
         const current = self.now();
         for (self.operations[0..self.ordinary_capacity]) |*op| {
             if (op.state == .worker and !op.canceled) {
@@ -813,6 +864,85 @@ pub const PollFailure = struct {
         return self.result;
     }
 };
+
+test "adapter reuses ordinary capacity only after terminal results are delivered" {
+    var loop: Loop = undefined;
+    try loop.init(std.testing.allocator, .{ .operations = 2, .resources = 2 });
+    defer loop.deinit() catch unreachable;
+    const first = try loop.openStream(.ipv4);
+    const second = try loop.openStream(.ipv4);
+    try std.testing.expectError(error.Capacity, loop.openStream(.ipv4));
+    const first_id = try loop.reserveOperation(first, .send, .{});
+    const second_id = try loop.reserveOperation(second, .send, .{});
+    try std.testing.expectError(error.Capacity, loop.reserveOperation(first, .send, .{}));
+    loop.rollback(second_id);
+    const retried = try loop.reserveOperation(second, .send, .{});
+    try std.testing.expectEqual(second_id.index, retried.index);
+    loop.finish(first_id.index, .ok, null, 0);
+    try std.testing.expectError(error.Capacity, loop.reserveOperation(first, .send, .{}));
+
+    var output: [1]t.Completion = undefined;
+    try std.testing.expectEqual(@as(usize, 1), loop.deliver(&output));
+    const reused = try loop.reserveOperation(first, .send, .{});
+    try std.testing.expectEqual(first_id.index, reused.index);
+    try std.testing.expect(reused.generation != first_id.generation);
+    try std.testing.expectError(error.StaleOperation, loop.cancel(first_id));
+    loop.rollback(reused);
+    loop.rollback(retried);
+    try loop.close(first, .{});
+    try loop.close(second, .{});
+    try std.testing.expectError(error.Capacity, loop.openStream(.ipv4));
+    for (0..2) |_| try (try nextResult(&loop)).check();
+    const replacement = try loop.openStream(.ipv4);
+    try std.testing.expectError(error.StaleHandle, loop.localAddress(first));
+    try loop.close(replacement, .{});
+    try (try nextResult(&loop)).check();
+}
+
+test "adapter retires exhausted generations from both free lists" {
+    var loop: Loop = undefined;
+    try loop.init(std.testing.allocator, .{ .operations = 1, .resources = 1 });
+    defer loop.deinit() catch unreachable;
+    const handle = try loop.openStream(.ipv4);
+    loop.resources[handle.index].generation = std.math.maxInt(u64) - 1;
+    const retiring_handle: t.Handle = .{
+        .index = handle.index,
+        .generation = std.math.maxInt(u64) - 1,
+    };
+    loop.operations[0].generation = std.math.maxInt(u64) - 1;
+    const id = try loop.reserveOperation(retiring_handle, .send, .{});
+    loop.finish(id.index, .ok, null, 0);
+    var output: [1]t.Completion = undefined;
+    try std.testing.expectEqual(@as(usize, 1), loop.deliver(&output));
+    try std.testing.expectError(error.Capacity, loop.reserveOperation(retiring_handle, .send, .{}));
+    try loop.close(retiring_handle, .{});
+    try (try nextResult(&loop)).check();
+    try std.testing.expectError(error.Capacity, loop.openStream(.ipv4));
+}
+
+test "adapter failed file open retires its pending close and restores both pools" {
+    var loop: Loop = undefined;
+    try loop.init(std.testing.allocator, .{
+        .operations = 1,
+        .resources = 1,
+        .executor = .{ .threads = 1 },
+    });
+    defer loop.deinit() catch unreachable;
+    const id = try loop.openFileAsync("src/mox_io/http_loop.zig/missing", .{}, .{});
+    const handle = loop.operations[id.index].request.handle;
+    try loop.close(handle, .{ .mode = .drain });
+    try std.testing.expectEqual(@as(usize, 1), loop.closing_count);
+    try std.testing.expectEqual(@as(usize, 1), loop.worker_pending_count);
+    const failed = try nextResult(&loop);
+    try std.testing.expectEqual(t.Status.failed, failed.status);
+    try std.testing.expect(failed.opened == null);
+    try std.testing.expectEqual(@as(usize, 0), loop.closing_count);
+    try std.testing.expectEqual(@as(usize, 0), loop.worker_pending_count);
+    const replacement = try loop.openStream(.ipv4);
+    try std.testing.expectError(error.StaleHandle, loop.close(handle, .{}));
+    try loop.close(replacement, .{});
+    try (try nextResult(&loop)).check();
+}
 
 fn nextResult(loop: *Loop) !t.Completion {
     var output: [1]t.Completion = undefined;
@@ -948,10 +1078,15 @@ test "adapter reserves file close while all ordinary operation slots are occupie
     _ = try loop.stat(file, .{});
     try loop.close(file, .{ .mode = .drain, .tag = 19 });
     try std.testing.expectEqual(t.Kind.stat, (try nextResult(&loop)).kind);
+    // Delivering stat schedules the reserved file-close job even though no
+    // ordinary job remains. It stays counted until its worker result retires.
+    try std.testing.expectEqual(@as(usize, 0), loop.closing_count);
+    try std.testing.expectEqual(@as(usize, 1), loop.worker_pending_count);
     const closed = try nextResult(&loop);
     try closed.check();
     try std.testing.expectEqual(t.Kind.close, closed.kind);
     try std.testing.expectEqual(@as(usize, 19), closed.tag);
+    try std.testing.expectEqual(@as(usize, 0), loop.worker_pending_count);
     try std.testing.expectError(error.StaleHandle, loop.stat(file, .{}));
 }
 

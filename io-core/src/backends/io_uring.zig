@@ -44,6 +44,7 @@ pub const Error = error{
     InvalidDescriptor,
     Closed,
     Unexpected,
+    CompletionLost,
 };
 
 pub const Ring = if (is_supported) NativeRing else Unsupported;
@@ -51,6 +52,10 @@ pub const Ring = if (is_supported) NativeRing else Unsupported;
 /// The public surface is available on other OSes without importing Linux syscalls.
 pub const Unsupported = struct {
     pub fn init(_: u32) Error!Unsupported {
+        return error.Unsupported;
+    }
+
+    pub fn initLogical(_: std.mem.Allocator, _: u32) (Error || std.mem.Allocator.Error)!Unsupported {
         return error.Unsupported;
     }
 
@@ -113,6 +118,12 @@ const NativeRing = if (is_supported) struct {
     user_capacity: u32 = 0,
     user_outstanding: u32 = 0,
     extended_wait: bool = false,
+    sq_flags: *u32 = undefined,
+    cq_overflow: *u32 = undefined,
+    retained_allocator: ?std.mem.Allocator = null,
+    retained: []Cqe = &.{},
+    retained_head: usize = 0,
+    retained_count: usize = 0,
 
     /// Capacity is 1..32767 user requests including retained completions. All
     /// partial fd/mapping acquisition is unwound on failure. No allocator needed.
@@ -120,8 +131,29 @@ const NativeRing = if (is_supported) struct {
         if (entry_capacity == 0 or entry_capacity > max_capacity) {
             return error.InvalidCapacity;
         }
+        return initCapacity(entry_capacity);
+    }
+
+    /// Separates logical in-flight capacity from physical SQ/CQ depth. NODROP
+    /// retains kernel overflow; bounded preallocated storage drains CQ pressure
+    /// while submitting more requests, without retiring caller-owned requests.
+    pub fn initLogical(
+        allocator: std.mem.Allocator,
+        entry_capacity: u32,
+    ) (Error || std.mem.Allocator.Error)!Self {
+        if (entry_capacity == 0 or entry_capacity == std.math.maxInt(u32))
+            return error.InvalidCapacity;
+        const retained = try allocator.alloc(Cqe, @as(usize, entry_capacity) + 1);
+        errdefer allocator.free(retained);
+        var self = try initCapacity(entry_capacity);
+        self.retained_allocator = allocator;
+        self.retained = retained;
+        return self;
+    }
+
+    fn initCapacity(entry_capacity: u32) Error!Self {
         var entries: u32 = 1;
-        while (entries < entry_capacity + 1) {
+        while (entries < @min(entry_capacity, max_capacity) + 1) {
             entries *= 2;
         }
         var parameters: abi.Parameters = .{
@@ -168,6 +200,8 @@ const NativeRing = if (is_supported) struct {
 
         self.sq_head = try pointer(u32, self.sq_map, parameters.sq.head, 1);
         self.sq_tail = try pointer(u32, self.sq_map, parameters.sq.tail, 1);
+        self.sq_flags = try pointer(u32, self.sq_map, parameters.sq.flags, 1);
+        self.cq_overflow = try pointer(u32, cq, parameters.cq.overflow, 1);
         self.cq_head = try pointer(u32, cq, parameters.cq.head, 1);
         self.cq_tail = try pointer(u32, cq, parameters.cq.tail, 1);
         self.sq_array = @ptrCast(try pointer(u32, self.sq_map, parameters.sq.array, entries));
@@ -213,10 +247,11 @@ const NativeRing = if (is_supported) struct {
                 _ = s.munmap(bytes);
             }
         }
+        if (self.retained_allocator) |allocator| allocator.free(self.retained);
         self.* = .{};
     }
 
-    /// Copies a single-shot NOP/ACCEPT/RECV/SEND/ASYNC_CANCEL. No SQE flags,
+    /// Copies a single-shot NOP/ACCEPT/CONNECT/RECV/SEND/ASYNC_CANCEL. No SQE flags,
     /// personalities, fixed buffers, priority, or auxiliary fields are accepted.
     /// Tokens must identify live requests uniquely; wake_token is reserved.
     /// ASYNC_CANCEL matches address as user_data, with operation_flags=0; it
@@ -232,6 +267,10 @@ const NativeRing = if (is_supported) struct {
         if (self.user_outstanding == self.user_capacity) {
             return error.QueueFull;
         }
+        // Flush before accepting this entry. A flush failure cannot leave the
+        // new request accepted, so caller submission rollback remains safe.
+        if (self.local_tail -% @atomicLoad(u32, self.sq_head, .acquire) >=
+            self.sq_capacity - 1) try self.flush();
         try self.queue(entry);
         self.user_outstanding += 1;
     }
@@ -252,7 +291,11 @@ const NativeRing = if (is_supported) struct {
             }
             const result = s.uringEnter(self.fd, pending, 0, 0, null);
             if (s.errno(result) != 0) {
-                return syscallError(s.errno(result));
+                const err = syscallError(s.errno(result));
+                // CQ overflow can block submission. Retain actual CQEs before
+                // retrying; their logical capacity is returned only by pop().
+                if (err == error.WouldBlock and try self.retainCompletions()) continue;
+                return err;
             }
             if (result == 0) {
                 return error.WouldBlock;
@@ -432,6 +475,7 @@ const NativeRing = if (is_supported) struct {
             abi.op_poll_add,
             abi.op_accept,
             abi.op_async_cancel,
+            abi.op_connect,
             abi.op_recv,
             abi.op_send,
         }) |opcode| {
@@ -488,6 +532,13 @@ fn validateEntry(entry: Sqe) Error!void {
             }
         },
         abi.op_accept, abi.op_recv, abi.op_send => {},
+        abi.op_connect => {
+            if (entry.operation_flags != 0 or entry.length != 0 or
+                entry.address == 0 or (entry.offset != 16 and entry.offset != 28))
+            {
+                return error.InvalidArgument;
+            }
+        },
         abi.op_async_cancel => {
             if (entry.operation_flags != 0 or entry.length != 0) {
                 return error.InvalidArgument;
