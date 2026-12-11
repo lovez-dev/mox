@@ -342,8 +342,10 @@ const UringLoop = if (is_supported) struct {
     /// prevent an infinite wait, but never prevent publishing newly queued SQEs.
     pub fn runOnce(self: *Self, timeout_ns: ?u64) Error!usize {
         if (self.identity == 0) return error.Closed;
-        try self.ring.flush();
-        if (self.operations.counts().completed != 0) return 0;
+        if (self.operations.counts().completed != 0) {
+            try self.ring.flush();
+            return 0;
+        }
         _ = try self.ring.wait(timeout_ns);
         const before = self.operations.counts().completed;
         for (0..self.options.event_batch) |_| {
@@ -719,9 +721,52 @@ test "uring wake and pending-completion guard never consume queued results" {
         if (loop.operations.counts().completed != 0) break;
     }
     try std.testing.expectEqual(@as(usize, 1), loop.operations.counts().completed);
+    // A deliverable write must not prevent publishing a newly queued read.
+    var buffer: [1]u8 = undefined;
+    const read = try loop.submitRead(pair.server, &buffer, 2);
     try std.testing.expectEqual(@as(usize, 0), try loop.runOnce(null));
+    try std.testing.expectEqual(
+        loop.ring.local_tail,
+        @atomicLoad(u32, loop.ring.sq_head, .acquire),
+    );
     const completion = (try loop.takeCompleted()).?;
     try std.testing.expectEqual(id, completion.id);
+    try loop.release(id);
+    _ = try loop.runOnce(0);
+    const received = (try loop.takeCompleted()) orelse try waitCompletion(&loop);
+    try std.testing.expectEqual(read, received.id);
+    try std.testing.expectEqual(@as(usize, 1), received.result.read.bytes);
+    try std.testing.expectEqual(@as(u8, 'x'), buffer[0]);
+    try loop.release(read);
+}
+
+test "uring finite waits publish pending reads without releasing borrowed storage" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    var loop = try Loop.init(std.testing.allocator, .{ .max_sockets = 3, .max_operations = 2 });
+    defer loop.deinit() catch unreachable;
+    const pair = try connectedPair(&loop);
+    defer loop.close(pair.listener) catch unreachable;
+    defer loop.close(pair.client) catch unreachable;
+    defer loop.close(pair.server) catch unreachable;
+
+    var buffer: [1]u8 = undefined;
+    const id = try loop.submitRead(pair.server, &buffer, 7);
+    try std.testing.expectEqual(@as(usize, 0), try loop.runOnce(1_000_000));
+    try std.testing.expectEqual(@as(?Completion, null), try loop.takeCompleted());
+    try std.testing.expectEqual(@as(u32, 1), loop.ring.outstanding());
+    try std.testing.expectEqual(
+        loop.ring.local_tail,
+        @atomicLoad(u32, loop.ring.sq_head, .acquire),
+    );
+    try std.testing.expectError(error.InvalidHandle, loop.release(id));
+
+    // A wait deadline does not cancel the read or return the caller's buffer.
+    // Both target and cancel CQEs must retire before the operation is releasable.
+    try loop.cancel(id);
+    const completion = try waitCompletion(&loop);
+    try std.testing.expectEqual(id, completion.id);
+    try std.testing.expectEqual(Result.cancelled, completion.result);
+    try std.testing.expectEqual(@as(u32, 0), loop.ring.outstanding());
     try loop.release(id);
 }
 

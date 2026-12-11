@@ -1,8 +1,8 @@
 //! Project-owned Linux raw syscall boundary for x86_64 and aarch64.
 //!
 //! All syscall numbers, register conventions, layouts, and errno translation live here.
-//! No libc or Zig stdlib OS wrappers are used. Raw calls return negative kernel errno;
-//! socket and poller helpers translate failures into their respective error sets.
+//! Socket/ring calls use raw syscalls; monotonic time uses the stdlib vDSO entry.
+//! Socket and poller helpers translate failures into their respective error sets.
 //! Socket calls make one attempt; poller retry/deadline policy remains with its owner.
 //! Buffers and descriptors are borrowed until return; successful creation transfers
 //! ownership. No call retains user buffers. closeOnce never retries, even after EINTR.

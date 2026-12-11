@@ -96,6 +96,29 @@ pub const Unsupported = struct {
     }
 };
 
+const RingSizing = struct {
+    entries: u32,
+    retained_count: usize,
+};
+
+// Logical capacity reserves one retained CQE for the wake poll. Physical SQ/CQ
+// depth is capped at Linux's 32768 SQ entries, including that reserved slot.
+fn ringSizing(entry_capacity: u32) Error!RingSizing {
+    if (entry_capacity == 0 or entry_capacity == std.math.maxInt(u32))
+        return error.InvalidCapacity;
+    var entries: u32 = 1;
+    // @min can infer a narrow integer from the constant bound. Widen before
+    // adding the wake slot so 32767 + 1 is evaluated as u32, never as u15.
+    const required_entries = @as(u32, @min(entry_capacity, max_capacity)) + 1;
+    while (entries < required_entries) {
+        entries *= 2;
+    }
+    return .{
+        .entries = entries,
+        .retained_count = @as(usize, entry_capacity) + 1,
+    };
+}
+
 const NativeRing = if (is_supported) struct {
     const Self = @This();
     const s = @import("linux_abi.zig");
@@ -143,9 +166,8 @@ const NativeRing = if (is_supported) struct {
         allocator: std.mem.Allocator,
         entry_capacity: u32,
     ) (Error || std.mem.Allocator.Error)!Self {
-        if (entry_capacity == 0 or entry_capacity == std.math.maxInt(u32))
-            return error.InvalidCapacity;
-        const retained = try allocator.alloc(Cqe, @as(usize, entry_capacity) + 1);
+        const sizing = try ringSizing(entry_capacity);
+        const retained = try allocator.alloc(Cqe, sizing.retained_count);
         errdefer allocator.free(retained);
         var self = try initCapacity(entry_capacity);
         self.retained_allocator = allocator;
@@ -154,10 +176,7 @@ const NativeRing = if (is_supported) struct {
     }
 
     fn initCapacity(entry_capacity: u32) Error!Self {
-        var entries: u32 = 1;
-        while (entries < @min(entry_capacity, max_capacity) + 1) {
-            entries *= 2;
-        }
+        const entries = (try ringSizing(entry_capacity)).entries;
         var parameters: abi.Parameters = .{
             .cq_entries = entries,
             .flags = abi.setup_cqsize,
@@ -309,42 +328,84 @@ const NativeRing = if (is_supported) struct {
         }
     }
 
-    /// Flushes first, then waits for at least one retained CQE without consuming it.
+    /// Publishes submissions and waits for a CQE without consuming it.
     /// null blocks indefinitely, zero polls, positive values are relative ns.
-    /// Returns false on timeout. EINTR returns Interrupted without extending time.
-    /// A finite blocking wait needs EXT_ARG; a zero poll works on every accepted ring.
+    /// Partial submissions use the kernel SQ head and the original deadline.
+    /// EINTR returns Interrupted; errors never roll back published submissions.
     pub fn wait(self: *Self, timeout_ns: ?u64) Error!bool {
         try self.checkOpen();
-        try self.flush();
-        if (try self.hasCompletion()) {
-            return true;
+        const finite = timeout_ns != null and timeout_ns.? != 0;
+        // With no deferred-taskrun setup flags, an empty poll needs no enter.
+        // Existing CQEs must not prevent publishing newly queued requests.
+        if ((timeout_ns != null and timeout_ns.? == 0) or try self.hasCompletion()) {
+            try self.flush();
+            return self.hasCompletion();
         }
-        if (timeout_ns != null and timeout_ns.? != 0 and !self.extended_wait) {
+        if (finite and !self.extended_wait) {
+            try self.flush();
+            if (try self.hasCompletion()) return true;
             return error.TimeoutUnsupported;
         }
-        var timeout: abi.Timespec = .{ .seconds = 0, .nanoseconds = 0 };
-        var arguments: abi.WaitArguments = .{};
-        const finite = timeout_ns != null and timeout_ns.? != 0;
-        if (finite) {
-            const duration = timeout_ns.?;
-            timeout = .{
-                .seconds = @intCast(duration / std.time.ns_per_s),
-                .nanoseconds = @intCast(duration % std.time.ns_per_s),
-            };
-            arguments.timeout = @intFromPtr(&timeout);
+        const deadline = if (finite) (try waitClockNs()) + timeout_ns.? else 0;
+        @atomicStore(u32, self.sq_tail, self.local_tail, .release);
+        while (true) {
+            const pending = self.local_tail -% @atomicLoad(u32, self.sq_head, .acquire);
+            if (pending > self.sq_capacity) return error.Unexpected;
+            var timeout: abi.Timespec = .{ .seconds = 0, .nanoseconds = 0 };
+            var arguments: abi.WaitArguments = .{};
+            if (finite) {
+                const now = try waitClockNs();
+                if (now >= deadline) {
+                    try self.flush();
+                    return self.hasCompletion();
+                }
+                const remaining = deadline - now;
+                timeout = .{
+                    .seconds = @intCast(remaining / std.time.ns_per_s),
+                    .nanoseconds = @intCast(remaining % std.time.ns_per_s),
+                };
+                arguments.timeout = @intFromPtr(&timeout);
+            }
+            // The common path publishes and blocks in one syscall. Neither a
+            // short submission nor CQ overflow may replay the accepted prefix.
+            const result = s.uringEnter(
+                self.fd,
+                pending,
+                1,
+                abi.enter_getevents | (if (finite) abi.enter_ext_arg else @as(u32, 0)),
+                if (finite) &arguments else null,
+            );
+            const code = s.errno(result);
+            if (code == 62) { // ETIME can still leave published SQEs to submit.
+                try self.flush();
+                return self.hasCompletion();
+            }
+            if (code != 0) {
+                const err = syscallError(code);
+                if (err == error.WouldBlock and try self.retainCompletions()) {
+                    try self.flush();
+                    return self.hasCompletion();
+                }
+                return err;
+            }
+            if (result > pending) return error.Unexpected;
+            if (try self.hasCompletion()) {
+                try self.flush();
+                return true;
+            }
+            const remaining = self.local_tail -% @atomicLoad(u32, self.sq_head, .acquire);
+            // enter can report the accepted submission count while its wait was
+            // interrupted. No CQE means keep waiting with the original deadline,
+            // including when the kernel has consumed every published SQE.
+            if (remaining != 0 and result == 0) return error.WouldBlock;
         }
-        const result = s.uringEnter(
-            self.fd,
-            0,
-            if (timeout_ns != null and timeout_ns.? == 0) 0 else 1,
-            abi.enter_getevents | (if (finite) abi.enter_ext_arg else @as(u32, 0)),
-            if (finite) &arguments else null,
-        );
-        const code = s.errno(result);
-        if (code != 0 and code != 62) { // ETIME is the extended-wait timeout.
-            return syscallError(code);
-        }
-        return self.hasCompletion();
+    }
+
+    fn waitClockNs() Error!u128 {
+        return s.monotonicNs() catch |err| switch (err) {
+            error.Interrupted => error.Interrupted,
+            error.ClockUnavailable => error.Unexpected,
+        };
     }
 
     /// Copies exactly one CQE and release-publishes its CQ slot only on success.
@@ -630,6 +691,33 @@ fn testRing(capacity: u32) !Ring {
     };
 }
 
+test "ring sizing caps physical depth and reserves wake completion capacity" {
+    const Case = struct { logical: u32, physical: u32 };
+    const cases = [_]Case{
+        .{ .logical = 1, .physical = 2 },
+        .{ .logical = 16_383, .physical = 16_384 },
+        .{ .logical = 16_384, .physical = 32_768 },
+        .{ .logical = 20_000, .physical = 32_768 },
+        .{ .logical = 32_766, .physical = 32_768 },
+        .{ .logical = 32_767, .physical = 32_768 },
+        .{ .logical = 32_768, .physical = 32_768 },
+        .{ .logical = 65_000, .physical = 32_768 },
+        .{ .logical = 65_535, .physical = 32_768 },
+        .{ .logical = 1_000_000, .physical = 32_768 },
+        .{ .logical = std.math.maxInt(u32) - 1, .physical = 32_768 },
+    };
+    for (cases) |case| {
+        const sizing = try ringSizing(case.logical);
+        try std.testing.expectEqual(case.physical, sizing.entries);
+        try std.testing.expectEqual(@as(usize, case.logical) + 1, sizing.retained_count);
+    }
+}
+
+test "ring sizing rejects capacities without room for wake completion reservation" {
+    try std.testing.expectError(error.InvalidCapacity, ringSizing(0));
+    try std.testing.expectError(error.InvalidCapacity, ringSizing(std.math.maxInt(u32)));
+}
+
 test "unsupported targets expose the complete ring surface" {
     if (comptime is_supported) {
         return error.SkipZigTest;
@@ -693,6 +781,29 @@ test "Linux capacity includes retained completions and becomes reusable after po
     try std.testing.expect(try ring.wait(1_000_000_000));
     try std.testing.expectEqual(@as(i32, 0), (try ring.pop()).?.result);
     try std.testing.expectEqual(@as(u32, 1), ring.capacity());
+}
+
+test "Linux zero-timeout polls submit pending SQEs without consuming CQEs" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    var ring = try testRing(2);
+    defer ring.deinit();
+    try std.testing.expect(!try ring.wait(0));
+    try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 101 });
+    _ = try ring.wait(0);
+    try std.testing.expectEqual(ring.local_tail, @atomicLoad(u32, ring.sq_head, .acquire));
+    try std.testing.expect(try ring.wait(null));
+    try std.testing.expectEqual(@as(u32, 1), ring.outstanding());
+
+    // An existing CQE must not hide the second submission or retire capacity.
+    try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 102 });
+    try std.testing.expect(try ring.wait(null));
+    try std.testing.expectEqual(ring.local_tail, @atomicLoad(u32, ring.sq_head, .acquire));
+    try std.testing.expectEqual(@as(u32, 2), ring.outstanding());
+    try std.testing.expectEqual(@as(u64, 101), (try ring.pop()).?.user_data);
+    try std.testing.expect(try ring.wait(null));
+    try std.testing.expectEqual(@as(u64, 102), (try ring.pop()).?.user_data);
+    try std.testing.expectEqual(@as(u32, 0), ring.outstanding());
+    try std.testing.expect(!try ring.wait(0));
 }
 
 test "Linux eventfd wake coalesces and re-arms without using user capacity" {
