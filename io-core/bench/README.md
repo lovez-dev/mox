@@ -16,8 +16,11 @@ Mox measurements must not download dependencies or contact external services. Th
 source and automated comparison runner are supplied under `bench/tokio/` and `bench/compare.py`.
 The dependency graph is committed in `bench/tokio/Cargo.lock`. Before measurements, fetch the
 pinned dependencies with `cargo fetch --locked`, then build with
-`cargo build --release --locked --offline` from `bench/tokio/`. Benchmarks run locally;
-CI does not install Rust or execute comparative measurements.
+`cargo build --release --locked --offline` from `bench/tokio/`. Performance measurements
+for this project run only in GitHub Actions. The active axum/fasthttp comparison is
+[`HTTP performance`](../../.github/workflows/performance.yml), documented in
+[`bench/http`](../../bench/http/README.md); the historical Tokio tools here are not
+part of that acceptance gate.
 
 
 ### Local echo smoke
@@ -43,7 +46,7 @@ experiment on a controlled private network. Never mix loopback and physical-netw
 
 ## Core microbenchmark smoke
 
-Run the in-process, bounded-resource microbenchmarks with:
+In a GitHub Actions job, the in-process, bounded-resource microbenchmark command is:
 
 ```sh
 zig build bench -Doptimize=ReleaseFast
@@ -52,7 +55,7 @@ zig build bench -Doptimize=ReleaseFast
 This runner reports ten timed repetitions each for buffer-pool acquire/release and deadline-queue
 schedule/cancel pairs, after a short warm-up. It records the OS, architecture, optimization mode,
 iteration count, throughput, and checksum. The measurements exclude initialization and output, use
-a monotonic clock, and do not contact external services. They are local smoke measurements, not
+a monotonic clock, and do not contact external services. They are core smoke measurements, not
 the network workload matrix or independent process repetitions required for performance acceptance.
 Output is written to stderr; redirect stderr to capture results.
 They do not compare against Tokio and establish no performance-parity claim. Each timed pair passes

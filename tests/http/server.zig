@@ -7,6 +7,7 @@ const State = struct {
     control: mox.server.ServerControl = .{},
     static_path: []const u8,
     loop_thread_id: u64,
+    blocking: bool,
 };
 
 fn state(ctx: *mox.server.Context) *State {
@@ -16,7 +17,7 @@ fn state(ctx: *mox.server.Context) *State {
 fn index(ctx: *mox.server.Context) !mox.response.Response {
     // This assertion turns blocking_handlers into an observed behavior, rather than
     // merely exercising the same handlers with a different configuration value.
-    if (mox.io.sync.Thread.currentId() == state(ctx).loop_thread_id) {
+    if (state(ctx).blocking and mox.io.sync.Thread.currentId() == state(ctx).loop_thread_id) {
         return error.HandlerRanOnLoopThread;
     }
     return .{ .body = "hello from io-core\n" };
@@ -24,6 +25,10 @@ fn index(ctx: *mox.server.Context) !mox.response.Response {
 
 fn echo(ctx: *mox.server.Context) !mox.response.Response {
     return .{ .body = ctx.body, .content_type = "application/octet-stream" };
+}
+
+fn value(ctx: *mox.server.Context) !mox.response.Response {
+    return .{ .body = try std.fmt.allocPrint(ctx.gpa, "value:{s}\n", .{ctx.param("id").?}) };
 }
 
 const Upload = struct {
@@ -267,15 +272,17 @@ fn ready(address: mox.io.Address) void {
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 3) return error.ExpectedUpstreamPortAndStaticFilePath;
+    if (args.len != 3 and args.len != 4) return error.ExpectedUpstreamPortAndStaticFilePath;
     const upstream_port = try std.fmt.parseInt(u16, args[1], 10);
     var app: Application = .{ .server = .{
         .static_path = args[2],
         .loop_thread_id = mox.io.sync.Thread.currentId(),
+        .blocking = args.len == 3,
     } };
     const routes = [_]mox.router.Route{
         .{ .method = .GET, .path = "/", .handler = index },
         .{ .method = .POST, .path = "/echo", .handler = echo },
+        .{ .method = .GET, .path = "/value/:id", .handler = value },
         .{ .method = .GET, .path = "/upload-state/:id", .handler = uploadStatus },
         .{ .method = .GET, .path = "/auth-upload-state/:id", .handler = authUploadStatus },
         .{
@@ -332,12 +339,13 @@ pub fn main(init: std.process.Init) !void {
         .control = &app.server.control,
         .application_state = &app.server,
         .error_handler = uploadError,
-        .blocking_handlers = true,
+        .blocking_handlers = app.server.blocking,
         .executor = .{ .threads = 2 },
         .shutdown_timeout_ms = 250,
         .request_timeout_ms = 10_000,
         .idle_timeout_ms = 10_000,
         .max_connections = 32,
+        .max_inflight_requests = 8,
     });
     if (app.server.control.getState() != .stopped) return error.ServerDidNotStop;
     mox.io.console.write("STOPPED\n");

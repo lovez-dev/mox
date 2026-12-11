@@ -25,11 +25,28 @@ pub const Transport = struct {
     receiving: bool = false,
     sending: bool = false,
     input: std.ArrayListUnmanaged(u8) = .empty,
+    input_offset: usize = 0,
     output: std.ArrayListUnmanaged(u8) = .empty,
     tx: std.ArrayListUnmanaged(u8) = .empty,
     scratch: [16 * 1024]u8 = undefined,
     /// Headers, file reads and upstream reads share this stable buffer, never concurrently.
     response_buffer: [64 * 1024]u8 = undefined,
+};
+
+/// Deferred observations own their path bytes; no request-arena slices survive here.
+pub const ResponseBatch = struct {
+    pub const max_requests = 16;
+    pub const max_bytes = 64 * 1024;
+
+    pub const Entry = struct {
+        observation: Observation,
+        admitted: bool,
+    };
+
+    entries: [max_requests]Entry = undefined,
+    len: usize = 0,
+    deadline: ?u64 = null,
+    close_after: bool = false,
 };
 
 pub const RequestState = struct {

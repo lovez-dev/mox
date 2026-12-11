@@ -151,6 +151,9 @@ const Server = struct {
         upstream: Upstream = .{},
         stream_done: bool = false,
         stream_end_on_close: response_types.Stream.End = .cancelled,
+        batch: state.ResponseBatch = .{},
+        deferred_dispatch: ?Dispatch = null,
+        batching: bool = false,
 
         fn allocator(c: *Connection) std.mem.Allocator {
             return c.server.budget.allocator();
@@ -203,6 +206,8 @@ const Server = struct {
             if (c.transport.closing or c.transport.receiving) {
                 return;
             }
+            // Flush completed responses before waiting for more request bytes.
+            if (c.batch.len != 0) return;
             _ = try c.server.loop.recv(c.transport.handle.?, &c.transport.scratch, c.options());
             c.transport.pending += 1;
             c.transport.receiving = true;
@@ -213,7 +218,14 @@ const Server = struct {
                 return;
             }
             std.mem.swap(std.ArrayListUnmanaged(u8), &c.transport.output, &c.transport.tx);
-            _ = try c.server.loop.sendAll(c.transport.handle.?, c.transport.tx.items, c.options());
+            var submit_options = c.options();
+            if (c.batch.deadline) |deadline| {
+                submit_options.deadline = if (submit_options.deadline) |current|
+                    @min(current, deadline)
+                else
+                    deadline;
+            }
+            _ = try c.server.loop.sendAll(c.transport.handle.?, c.transport.tx.items, submit_options);
             c.transport.pending += 1;
             c.transport.sending = true;
         }
@@ -261,13 +273,24 @@ const Server = struct {
             c.closeHandle(&c.upstream.handle);
         }
 
+        fn input(c: *Connection) []u8 {
+            return c.transport.input.items[c.transport.input_offset..];
+        }
+
         fn removeInput(c: *Connection, count: usize) void {
-            std.mem.copyForwards(
-                u8,
-                c.transport.input.items[0 .. c.transport.input.items.len - count],
-                c.transport.input.items[count..],
-            );
-            c.transport.input.items.len -= count;
+            std.debug.assert(count <= c.input().len);
+            c.transport.input_offset += count;
+            if (c.transport.input_offset == c.transport.input.items.len) {
+                c.transport.input.clearRetainingCapacity();
+                c.transport.input_offset = 0;
+            }
+        }
+
+        fn compactInput(c: *Connection) void {
+            const remaining = c.input();
+            std.mem.copyForwards(u8, c.transport.input.items[0..remaining.len], remaining);
+            c.transport.input.items.len = remaining.len;
+            c.transport.input_offset = 0;
         }
 
         fn releaseHttpAdmission(c: *Connection) void {
@@ -277,9 +300,31 @@ const Server = struct {
             }
         }
 
+        fn observationNow(c: *Connection, observation: *const Observation) u64 {
+            return if (c.server.config.metrics != null or
+                c.server.config.on_request_complete != null)
+                c.server.loop.now() / 1_000_000
+            else
+                observation.started_ms;
+        }
+
+        fn finishBatch(c: *Connection, complete: bool) void {
+            for (c.batch.entries[0..c.batch.len]) |*entry| {
+                if (!complete and entry.observation.error_name == null) {
+                    entry.observation.error_name = c.request_state.observation.error_name;
+                }
+                if (entry.observation.finish(c.observationNow(&entry.observation), complete)) |event| {
+                    if (c.server.config.on_request_complete) |callback| callback(event);
+                }
+                if (entry.admitted) c.server.admission.release();
+            }
+            c.batch.len = 0;
+            c.batch.deadline = null;
+        }
+
         fn finishObservation(c: *Connection, complete: bool) void {
             if (c.request_state.observation.finish(
-                c.server.loop.now() / 1_000_000,
+                c.observationNow(&c.request_state.observation),
                 complete,
             )) |event| {
                 if (c.server.config.on_request_complete) |callback| {
@@ -330,10 +375,31 @@ const Server = struct {
         }
 
         fn process(c: *Connection) !void {
+            // The loop is bounded by the batch capacity; no request recursively starts another.
+            c.batching = !c.server.config.blocking_handlers and !c.transport.sending;
+            defer c.batching = false;
+            while (true) {
+                const previous = c.batch.len;
+                try c.processOne();
+                if (c.batch.len == previous or c.batch.close_after or
+                    c.batch.len == state.ResponseBatch.max_requests or
+                    c.transport.output.items.len == state.ResponseBatch.max_bytes)
+                    break;
+            }
+            if (c.batch.len != 0) try c.flush();
+        }
+
+        fn processOne(c: *Connection) !void {
             if (c.server.draining and c.request_state.request == null) {
                 c.close();
                 return;
             }
+            // Queued responses still own admission slots until their send completes. Leave
+            // the next request untouched so batching cannot manufacture a 503 rejection.
+            if (c.request_state.request == null and c.batch.len != 0 and
+                c.server.admission.max_inflight != 0 and
+                c.server.admission.active >= c.server.admission.max_inflight)
+                return;
             if (c.request_state.request == null and !try c.readHead()) {
                 return;
             }
@@ -360,11 +426,13 @@ const Server = struct {
                 c.transport.pending += 1;
                 return;
             }
-            try c.dispatch(try c.callHandler());
+            const result = try c.callHandler();
+            if (result == .response and c.batching and try c.queueResponse(result.response)) return;
+            try c.dispatch(result);
         }
 
         fn readHead(c: *Connection) !bool {
-            if (c.transport.input.items.len != 0 and c.needsRequestObservation() and
+            if (c.input().len != 0 and c.needsRequestObservation() and
                 !c.request_state.observation.active)
             {
                 c.request_state.observation.start(
@@ -376,7 +444,7 @@ const Server = struct {
                 std.math.maxInt(usize)
             else
                 c.server.config.max_body_size;
-            switch (http.parseHeadWithLimit(c.transport.input.items, limit)) {
+            switch (http.parseHeadWithLimit(c.input(), limit)) {
                 .incomplete => {
                     try c.receive();
                     return false;
@@ -397,9 +465,9 @@ const Server = struct {
                     const head_len = req.head.len + 4;
                     const copy = try c.request_state.arena.allocator().dupe(
                         u8,
-                        c.transport.input.items[0..head_len],
+                        c.input()[0..head_len],
                     );
-                    c.request_state.request = http.rebaseHead(req, c.transport.input.items, copy);
+                    c.request_state.request = http.rebaseHead(req, c.input(), copy);
                     c.removeInput(head_len);
                     c.request_state.keep_alive = req.keep_alive;
                     if (c.needsRequestObservation() and !c.request_state.observation.active) {
@@ -412,7 +480,11 @@ const Server = struct {
                         req.method,
                         "(unmatched)",
                     );
-                    if (c.server.admission.acquire(c.server.loop.now() / 1_000_000)) |status| {
+                    const admission_now = if (c.server.config.max_requests_per_second != 0)
+                        c.server.loop.now() / 1_000_000
+                    else
+                        0;
+                    if (c.server.admission.acquire(admission_now)) |status| {
                         try c.fail(status);
                         return false;
                     }
@@ -458,7 +530,7 @@ const Server = struct {
                 if (c.request_state.body_stream_complete) return true;
                 if (req.chunked) return c.readChunkedStream();
                 const size = @min(
-                    c.transport.input.items.len,
+                    c.input().len,
                     req.body_expected - c.request_state.body_received,
                 );
                 const final = c.request_state.body_received + size == req.body_expected;
@@ -468,7 +540,7 @@ const Server = struct {
                     c.request_state.entry.?.on_body.?(
                         &ctx,
                         c.request_state.body_state,
-                        c.transport.input.items[0..size],
+                        c.input()[0..size],
                         final,
                     ) catch |err| {
                         c.recordError(err);
@@ -492,7 +564,7 @@ const Server = struct {
                     c.server.config.max_body_size;
                 const decoded = c.request_state.chunk_decoder.decode(
                     c.request_state.arena.allocator(),
-                    c.transport.input.items,
+                    c.input(),
                     limit,
                 ) catch |err| {
                     c.recordError(err);
@@ -519,11 +591,11 @@ const Server = struct {
                     },
                 }
             } else {
-                if (c.transport.input.items.len < req.body_expected) {
+                if (c.input().len < req.body_expected) {
                     try c.receive();
                     return false;
                 }
-                req.body = c.transport.input.items[0..req.body_expected];
+                req.body = c.input()[0..req.body_expected];
                 req.body_complete = true;
                 c.request_state.consumed = req.body_expected;
             }
@@ -538,7 +610,7 @@ const Server = struct {
             var consumed: usize = 0;
             while (true) {
                 const step = c.request_state.chunk_stream_decoder.next(
-                    c.transport.input.items[consumed..],
+                    c.input()[consumed..],
                     limit,
                 ) catch |err| {
                     c.recordError(err);
@@ -567,7 +639,7 @@ const Server = struct {
                     c.request_state.body_stream_complete = true;
                     return true;
                 }
-                if (consumed == c.transport.input.items.len) {
+                if (consumed == c.input().len) {
                     // All wire bytes were consumed. Retain only decoder metadata;
                     // the next receive cannot grow a cached copy of the upload.
                     c.removeInput(consumed);
@@ -592,6 +664,11 @@ const Server = struct {
         }
 
         fn dispatch(c: *Connection, result: Dispatch) !void {
+            if (c.batch.len != 0) {
+                c.deferred_dispatch = result;
+                if (result == .response) c.request_state.response = result.response;
+                return;
+            }
             switch (result) {
                 .response => |response| try c.respond(response),
                 .proxy => |proxy_options| try c.startProxy(proxy_options),
@@ -686,7 +763,60 @@ const Server = struct {
             }
             return true;
         }
+
+        /// Only ordinary loop-owned responses can relinquish their request arena early.
+        /// Complex responses remain pinned and resume after this batch's send completes.
+        fn queueResponse(c: *Connection, response: response_types.Response) ResponseError!bool {
+            if (c.batch.len == state.ResponseBatch.max_requests) return false;
+            if (response.stream != null or response.file_path.len != 0 or
+                response.ws_handler != null or response.sse_handler != null or
+                c.request_state.body_initialized or @backingInt(response.status) < 200)
+                return false;
+            const head_only = c.request_state.request.?.method == .HEAD or
+                !http.bodyAllowed(response.status);
+            const header_bytes = try http.serialize(.{
+                .status = response.status,
+                .content_type = response.content_type,
+                .headers = response.headers,
+                .body_length = response.body.len,
+                .chunked = false,
+            }, c.request_state.keep_alive and !c.server.draining, true, &c.transport.response_buffer);
+            const body = if (head_only) "" else response.body;
+            const remaining = state.ResponseBatch.max_bytes - c.transport.output.items.len;
+            if (header_bytes.len > remaining or body.len > remaining - header_bytes.len)
+                return false;
+
+            const output_start = c.transport.output.items.len;
+            errdefer c.transport.output.items.len = output_start;
+            try c.transport.output.appendSlice(c.allocator(), header_bytes);
+            try c.transport.output.appendSlice(c.allocator(), body);
+            _ = c.recordHandlerFailure();
+            c.request_state.observation.status = @intCast(@backingInt(response.status));
+            const deadline = c.options().deadline;
+            if (deadline) |value| {
+                c.batch.deadline = if (c.batch.deadline) |current| @min(current, value) else value;
+            }
+            c.batch.entries[c.batch.len] = .{
+                .observation = c.request_state.observation,
+                .admitted = c.request_state.admitted,
+            };
+            c.batch.len += 1;
+            c.batch.close_after = !c.request_state.keep_alive or c.server.draining;
+            c.request_state.admitted = false;
+            c.request_state.observation = .{};
+            c.removeInput(c.request_state.consumed);
+            c.request_state.reset(&c.server.budget, c.server.config.request_arena_retain_bytes);
+            c.worker.resetResponse();
+            c.mode = .reading;
+            return true;
+        }
+
         fn respond(c: *Connection, response: response_types.Response) ResponseError!void {
+            if (c.batch.len != 0) {
+                c.request_state.response = response;
+                c.deferred_dispatch = .{ .response = response };
+                return;
+            }
             _ = c.recordHandlerFailure();
             c.request_state.response = response;
             c.request_state.observation.status = @intCast(@backingInt(response.status));
@@ -790,6 +920,24 @@ const Server = struct {
         }
 
         fn afterSend(c: *Connection) !void {
+            if (c.batch.len != 0) {
+                const close_after = c.batch.close_after;
+                c.finishBatch(true);
+                c.batch.close_after = false;
+                if (close_after or (c.server.draining and c.deferred_dispatch == null and
+                    c.request_state.request == null))
+                {
+                    c.close();
+                    return;
+                }
+                if (c.deferred_dispatch) |result| {
+                    c.deferred_dispatch = null;
+                    try c.dispatch(result);
+                } else {
+                    try c.process();
+                }
+                return;
+            }
             if (c.transport.output.items.len != 0) {
                 try c.flush();
                 return;
@@ -952,7 +1100,7 @@ const Server = struct {
             }
             while (true) {
                 const frame = ws.parseWithLimit(
-                    c.transport.input.items,
+                    c.input(),
                     c.server.config.ws_max_message_size,
                 ) catch |err| {
                     c.endWs(if (err == error.MessageTooLarge) 1009 else 1002);
@@ -1254,6 +1402,7 @@ const Server = struct {
                             c.server.config.metrics,
                         );
                     }
+                    c.compactInput();
                     try c.transport.input.appendSlice(
                         c.allocator(),
                         c.transport.scratch[0..result.bytes],
@@ -1452,7 +1601,7 @@ const Server = struct {
             }
         }
         for (self.connections.items) |c| {
-            if (immediate or c.request_state.request == null) {
+            if (immediate or (c.request_state.request == null and c.batch.len == 0)) {
                 c.close();
             }
         }
@@ -1596,6 +1745,7 @@ const Server = struct {
                 continue;
             }
             c.releaseRequest(c.stream_end_on_close);
+            c.finishBatch(false);
             c.finishObservation(false);
             if (c.worker.arena) |*arena| {
                 arena.deinit();
@@ -1771,7 +1921,7 @@ test "streaming uploads release wire storage and keep one deadline and lifecycle
     try std.testing.expect(try connection.readBody());
     // Re-entering body processing cannot deliver a second final notification.
     try std.testing.expect(try connection.readBody());
-    try std.testing.expectEqualStrings("NEXT", connection.transport.input.items);
+    try std.testing.expectEqualStrings("NEXT", connection.input());
     try std.testing.expectEqual(@as(usize, 1), probe.inits);
     try std.testing.expectEqual(@as(usize, 1), probe.guards);
     try std.testing.expectEqual(@as(usize, 1), probe.finals);
@@ -2469,4 +2619,370 @@ test "server cleanup retains owned state across a poll failure and finishes reti
     try std.testing.expect(observed.retained);
     try std.testing.expectEqual(@as(usize, 0), server.budget.used);
     try std.testing.expectEqual(@as(usize, 0), server.listener_pending);
+}
+
+test "bounded pipeline owns output, observation paths and admission until delivery" {
+    const Handler = struct {
+        fn handle(ctx: *context_types.Context) !response_types.Response {
+            return .{ .body = try std.fmt.allocPrint(ctx.gpa, "{s}:{s}", .{
+                ctx.param("id").?, ctx.body,
+            }) };
+        }
+    };
+    var collector: @import("metrics.zig").Collector = .{};
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{.{ .method = .POST, .path = "/item/:id", .handler = Handler.handle }},
+        .executor = .disabled,
+        .max_connections = 1,
+        .metrics = &collector,
+    });
+    defer server.deinit();
+    var c: Server.Connection = .{
+        .server = &server,
+        .transport = .{ .handle = null, .sending = true },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
+        .batching = true,
+    };
+    defer c.request_state.arena.deinit();
+    defer c.transport.input.deinit(c.allocator());
+    defer c.transport.output.deinit(c.allocator());
+    defer c.finishObservation(false);
+    defer c.finishBatch(false);
+    for (0..17) |index| {
+        var buffer: [200]u8 = undefined;
+        const request = try std.fmt.bufPrint(
+            &buffer,
+            "POST /item/{d} HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc",
+            .{index},
+        );
+        try c.transport.input.appendSlice(c.allocator(), request);
+    }
+    for (0..16) |_| try c.processOne();
+    try std.testing.expectEqual(@as(usize, 16), c.batch.len);
+    try std.testing.expectEqual(@as(usize, 16), server.admission.active);
+    try std.testing.expectEqual(@as(u64, 0), collector.completed_requests.load(.monotonic));
+    try std.testing.expect(c.transport.output.items.len <= state.ResponseBatch.max_bytes);
+    try std.testing.expect(c.input().len != 0);
+    for (c.batch.entries[0..c.batch.len]) |entry| {
+        try std.testing.expectEqualStrings(
+            "/item/:id",
+            entry.observation.path[0..entry.observation.path_len],
+        );
+    }
+    try std.testing.expect(std.mem.indexOf(u8, c.transport.output.items, "0:abcHTTP/1.1") != null);
+    try std.testing.expect(std.mem.endsWith(u8, c.transport.output.items, "15:abc"));
+    const deadline = c.batch.deadline.?;
+    try std.testing.expect(deadline <= c.server.loop.now() + 30_000_000_000);
+    c.finishBatch(true);
+    c.finishBatch(false);
+    try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+    try std.testing.expectEqual(@as(u64, 16), collector.completed_requests.load(.monotonic));
+    c.transport.output.clearRetainingCapacity();
+    try c.processOne();
+    c.recordError(error.TimedOut);
+    c.finishBatch(false);
+    c.finishBatch(false);
+    try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+    try std.testing.expectEqual(@as(u64, 1), collector.aborted_requests.load(.monotonic));
+}
+
+test "batch byte limit defers large responses and malformed requests preserve ordering" {
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+    });
+    defer server.deinit();
+    var c: Server.Connection = .{
+        .server = &server,
+        .transport = .{ .handle = null, .sending = true },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
+        .batching = true,
+    };
+    defer c.request_state.arena.deinit();
+    defer c.transport.input.deinit(c.allocator());
+    defer c.transport.output.deinit(c.allocator());
+    defer c.finishObservation(false);
+    defer c.finishBatch(false);
+    try c.transport.input.appendSlice(c.allocator(), "GET / HTTP/1.1\r\nHost: x\r\n\r\n" ++
+        "GET / HTTP/1.1\r\nHost: x\r\n\r\nINVALID\r\n\r\n");
+    try c.processOne();
+    try std.testing.expect(try c.readHead());
+    const large_body: [state.ResponseBatch.max_bytes]u8 = @splat('x');
+    try std.testing.expect(!try c.queueResponse(.{ .body = &large_body }));
+    try std.testing.expectEqual(@as(usize, 1), c.batch.len);
+    try std.testing.expect(try c.queueResponse(.{ .body = "second" }));
+    try c.processOne();
+    try std.testing.expectEqual(@as(usize, 2), c.batch.len);
+    try std.testing.expectEqual(.bad_request, c.deferred_dispatch.?.response.status);
+    c.finishBatch(true);
+    c.deferred_dispatch = null;
+    try c.respond(.{ .status = .bad_request, .body = "bad_request" });
+    try std.testing.expect(std.mem.endsWith(u8, c.transport.output.items, "bad_request"));
+}
+
+test "batch output allocation failure rolls back bytes and cancellation aborts each request once" {
+    var collector: @import("metrics.zig").Collector = .{};
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+        .metrics = &collector,
+    });
+    defer server.deinit();
+    var c: Server.Connection = .{
+        .server = &server,
+        .transport = .{ .handle = null, .sending = true },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
+        .batching = true,
+    };
+    defer c.request_state.arena.deinit();
+    defer c.transport.input.deinit(c.allocator());
+    defer c.transport.output.deinit(c.allocator());
+    defer c.finishObservation(false);
+    defer c.finishBatch(false);
+    try c.transport.input.appendSlice(c.allocator(), "GET / HTTP/1.1\r\nHost: x\r\n\r\n" ++
+        "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    try c.processOne();
+    try std.testing.expect(try c.readHead());
+    const before = c.transport.output.items.len;
+    // Permit the header append, then refuse the body growth through the real memory budget.
+    try c.transport.output.ensureTotalCapacity(c.allocator(), before + 256);
+    const body = try std.testing.allocator.alloc(u8, 32 * 1024);
+    defer std.testing.allocator.free(body);
+    @memset(body, 'x');
+    server.budget.limit = server.budget.used;
+    try std.testing.expectError(error.OutOfMemory, c.queueResponse(.{ .body = body }));
+    try std.testing.expectEqual(before, c.transport.output.items.len);
+    try std.testing.expectEqual(@as(usize, 1), c.batch.len);
+    try std.testing.expectEqual(@as(usize, 2), server.admission.active);
+    // sendAll reports a single terminal error even if a prefix was written. None of the
+    // unresolved requests may emit a successful lifecycle event for that partial prefix.
+    try c.completeClient(.{
+        .id = null,
+        .handle = t.invalid_handle,
+        .kind = .send,
+        .status = .canceled,
+        .bytes = 10,
+    });
+    try std.testing.expect(c.transport.closing);
+    c.finishBatch(false);
+    c.finishObservation(false);
+    c.finishBatch(false);
+    c.finishObservation(false);
+    try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+    try std.testing.expectEqual(@as(u64, 2), collector.aborted_requests.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), collector.completed_requests.load(.monotonic));
+}
+
+test "queued responses release admission before parsing the next pipelined head" {
+    for ([_]usize{ 1, 2 }) |limit| {
+        var collector: @import("metrics.zig").Collector = .{};
+        var server: Server = undefined;
+        try server.init(.{
+            .gpa = std.testing.allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{},
+            .executor = .disabled,
+            .max_connections = 1,
+            .max_inflight_requests = limit,
+            .metrics = &collector,
+        });
+        defer server.deinit();
+        var c: Server.Connection = .{
+            .server = &server,
+            .transport = .{ .handle = null, .sending = true },
+            .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
+            .batching = true,
+        };
+        defer c.request_state.arena.deinit();
+        defer c.transport.input.deinit(c.allocator());
+        defer c.transport.output.deinit(c.allocator());
+        defer c.finishObservation(false);
+        defer c.finishBatch(false);
+        for (0..limit + 1) |_| {
+            try c.transport.input.appendSlice(c.allocator(), "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        }
+        for (0..limit) |_| try c.processOne();
+        const pending_head = c.input();
+        try c.processOne();
+        try std.testing.expectEqualStrings(pending_head, c.input());
+        try std.testing.expect(c.request_state.request == null);
+        try std.testing.expect(c.deferred_dispatch == null);
+        try std.testing.expectEqual(limit, c.batch.len);
+        try std.testing.expectEqual(limit, server.admission.active);
+        try std.testing.expectEqual(@as(u64, 0), collector.completed_requests.load(.monotonic));
+
+        c.finishBatch(true);
+        c.transport.output.clearRetainingCapacity();
+        try c.processOne();
+        try std.testing.expectEqual(@as(usize, 1), c.batch.len);
+        try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+        try std.testing.expectEqual(@as(usize, 0), c.input().len);
+        try std.testing.expect(c.deferred_dispatch == null);
+        c.finishBatch(true);
+        try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+        try std.testing.expectEqual(
+            @as(u64, @intCast(limit + 1)),
+            collector.completed_requests.load(.monotonic),
+        );
+        try std.testing.expectEqual(@as(u64, 0), collector.aborted_requests.load(.monotonic));
+    }
+}
+
+test "shutdown retires queued batch before reclaiming connection admission" {
+    for ([_]bool{ false, true }) |immediate| {
+        var collector: @import("metrics.zig").Collector = .{};
+        var server: Server = undefined;
+        try server.init(.{
+            .gpa = std.testing.allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{},
+            .executor = .disabled,
+            .max_connections = 1,
+            .metrics = &collector,
+        });
+        defer server.deinit();
+        const gpa = server.budget.allocator();
+        const c = try gpa.create(Server.Connection);
+        c.* = .{
+            .server = &server,
+            .transport = .{ .handle = null, .sending = true },
+            .request_state = .{ .arena = std.heap.ArenaAllocator.init(gpa) },
+            .batching = true,
+        };
+        server.connections.append(gpa, c) catch |err| {
+            c.request_state.arena.deinit();
+            gpa.destroy(c);
+            return err;
+        };
+        collector.connectionOpened();
+        try c.transport.input.appendSlice(gpa, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        try c.processOne();
+        std.mem.swap(std.ArrayListUnmanaged(u8), &c.transport.output, &c.transport.tx);
+
+        server.beginDrain(immediate);
+        try std.testing.expectEqual(immediate, c.transport.closing);
+        try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+        if (!immediate) {
+            try c.completeClient(.{
+                .id = null,
+                .handle = t.invalid_handle,
+                .kind = .send,
+                .status = .ok,
+            });
+            try std.testing.expect(c.transport.closing);
+        }
+        server.reap();
+        server.reap();
+        try std.testing.expectEqual(@as(usize, 0), server.connections.items.len);
+        try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+        try std.testing.expectEqual(
+            @as(u64, if (immediate) 0 else 1),
+            collector.completed_requests.load(.monotonic),
+        );
+        try std.testing.expectEqual(
+            @as(u64, if (immediate) 1 else 0),
+            collector.aborted_requests.load(.monotonic),
+        );
+        try std.testing.expectEqual(@as(u64, 0), collector.active_requests.load(.monotonic));
+    }
+}
+
+test "deferred stream survives batch retirement and closes once on header allocation failure" {
+    const Stream = response_types.Stream;
+    const Probe = struct {
+        nexts: usize = 0,
+        closes: usize = 0,
+        end: ?Stream.End = null,
+
+        fn next(raw: *anyopaque, _: *response_types.StreamWriter) anyerror!void {
+            const probe: *@This() = @ptrCast(@alignCast(raw));
+            probe.nexts += 1;
+            return error.UnexpectedProducerCall;
+        }
+
+        fn close(raw: *anyopaque, end: Stream.End) void {
+            const probe: *@This() = @ptrCast(@alignCast(raw));
+            probe.closes += 1;
+            probe.end = end;
+        }
+    };
+    var probe: Probe = .{};
+    var collector: @import("metrics.zig").Collector = .{};
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+        .metrics = &collector,
+    });
+    defer server.deinit();
+    const gpa = server.budget.allocator();
+    const c = try gpa.create(Server.Connection);
+    c.* = .{
+        .server = &server,
+        .transport = .{ .handle = null, .sending = true },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(gpa) },
+        .batching = true,
+    };
+    server.connections.append(gpa, c) catch |err| {
+        c.request_state.arena.deinit();
+        gpa.destroy(c);
+        return err;
+    };
+    collector.connectionOpened();
+    try c.transport.input.appendSlice(gpa, "GET / HTTP/1.1\r\nHost: x\r\n\r\n" ++
+        "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n");
+    try c.processOne();
+    try std.testing.expect(try c.readHead());
+    try c.dispatch(.{ .response = .{ .stream = .{
+        .state = &probe,
+        .next = Probe.next,
+        .close = Probe.close,
+    } } });
+    try std.testing.expectEqual(@as(usize, 1), c.batch.len);
+    try std.testing.expectEqual(@as(usize, 2), server.admission.active);
+    try std.testing.expectEqual(@as(usize, 0), probe.closes);
+    try std.testing.expect(c.request_state.response.stream != null);
+
+    // Model the real output/tx ownership transfer: the batch is delivered, but the
+    // deferred response must allocate its own headers after that send retires.
+    std.mem.swap(std.ArrayListUnmanaged(u8), &c.transport.output, &c.transport.tx);
+    server.budget.limit = server.budget.used;
+    c.completeClient(.{
+        .id = null,
+        .handle = t.invalid_handle,
+        .kind = .send,
+        .status = .ok,
+    }) catch |err| c.closeWithError(err);
+    try std.testing.expect(c.transport.closing);
+    try std.testing.expectEqualStrings("OutOfMemory", c.request_state.observation.error_name.?);
+    try std.testing.expectEqual(@as(usize, 0), c.batch.len);
+    try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+    try std.testing.expectEqual(@as(u64, 1), collector.completed_requests.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), collector.aborted_requests.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), probe.nexts);
+    try std.testing.expectEqual(@as(usize, 0), probe.closes);
+
+    server.reap();
+    server.reap();
+    try std.testing.expectEqual(@as(?Stream.End, .failed), probe.end);
+    try std.testing.expectEqual(@as(usize, 1), probe.closes);
+    try std.testing.expectEqual(@as(usize, 0), server.connections.items.len);
+    try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+    try std.testing.expectEqual(@as(u64, 1), collector.completed_requests.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), collector.aborted_requests.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), collector.active_requests.load(.monotonic));
 }

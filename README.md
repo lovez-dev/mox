@@ -49,6 +49,9 @@ Windows, and kqueue on macOS/FreeBSD. The HTTP transport adapter uses its `IoRun
 for accept, active connections, reads, writes and deadlines. A bounded executor handles
 blocking application callbacks and disk work. Complete sends track partial writes, and
 connection teardown waits for operations to retire before releasing their buffers.
+Already-buffered HTTP/1.1 requests can share a bounded response batch (at most 16 requests
+and 64 KiB). Responses retain wire order; streams, files and protocol upgrades flush preceding
+ordinary responses before continuing. In-flight limits and absolute deadlines still apply.
 
 The framework exports `mox.io` for HTTP-facing address, filesystem and transport utilities.
 `mox.io.core` exposes the underlying I/O package. The core can also be developed independently

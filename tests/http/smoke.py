@@ -164,6 +164,51 @@ def keepalive_pipeline(port: int) -> None:
         wire.eof()
 
 
+def mixed_pipeline(port: int) -> None:
+    expected: list[bytes] = []
+    requests = bytearray()
+    for index in range(49):
+        if index % 2:
+            payload = bytes([index]) * (index * 17 + 1)
+            requests.extend(request("POST", "/echo", payload))
+            expected.append(payload)
+        else:
+            requests.extend(request("GET", f"/value/{index}"))
+            expected.append(f"value:{index}\n".encode("ascii"))
+    requests.extend(request("GET", "/stream"))
+    expected.append(b"first\nsecond\nthird\n")
+    requests.extend(request("GET", "/value/last", close=True))
+    expected.append(b"value:last\n")
+    with Wire(port) as wire:
+        wire.send(bytes(requests))
+        for body in expected:
+            expect_response(wire, body)
+        wire.eof()
+
+    # Flush the ready response without waiting for the next request's missing bytes.
+    with Wire(port) as wire:
+        partial = request("POST", "/echo", b"partial-body")
+        wire.send(request("GET", "/value/first") + partial[:-5])
+        expect_response(wire, b"value:first\n")
+        wire.send(partial[-5:] + request("GET", "/value/last", close=True))
+        expect_response(wire, b"partial-body")
+        expect_response(wire, b"value:last\n")
+        wire.eof()
+
+    with Wire(port) as wire:
+        wire.send(request("GET", "/value/before") + b"INVALID\r\n\r\n"
+                  + request("GET", "/value/ignored"))
+        expect_response(wire, b"value:before\n")
+        expect_response(wire, b"bad_request", status=400)
+        wire.eof()
+
+    with Wire(port) as wire:
+        wire.send(request("GET", "/value/closed", close=True)
+                  + request("GET", "/value/ignored"))
+        expect_response(wire, b"value:closed\n")
+        wire.eof()
+
+
 def fragmented_posts(port: int) -> None:
     payload = bytes(range(256)) * 513
     head, body = request("POST", "/echo", payload).split(b"\r\n\r\n", 1)
@@ -360,8 +405,11 @@ def large_file_and_streams(port: int, static_data: bytes) -> None:
         size = 4 * 1024 * 1024
         pattern = bytes(range(251))
         expect_response(wire, (pattern * (size // 251 + 1))[:size])
-        wire.send(request("GET", "/file"))
+        wire.send(request("GET", "/value/before-file") + request("GET", "/file")
+                  + request("GET", "/value/after-file"))
+        expect_response(wire, b"value:before-file\n")
         expect_response(wire, static_data)
+        expect_response(wire, b"value:after-file\n")
 
         wire.send(request("GET", "/stream"))
         headers = expect_response(wire, b"first\nsecond\nthird\n")
@@ -376,7 +424,8 @@ def large_file_and_streams(port: int, static_data: bytes) -> None:
         expect_response(wire, b"2\n")
 
     with Wire(port) as wire:
-        wire.send(request("GET", "/events", close=True))
+        wire.send(request("GET", "/value/before-sse") + request("GET", "/events", close=True))
+        expect_response(wire, b"value:before-sse\n")
         status, headers, body = wire.response()
         require(status == 200, f"SSE status: {status}")
         require(
@@ -403,10 +452,12 @@ def websocket(port: int, path: str, *, worker: bool) -> None:
     with Wire(port) as wire:
         key = base64.b64encode(b"mox-smoke-key123")
         wire.send(
-            f"GET {path} HTTP/1.1\r\nHost: localhost\r\n".encode("ascii")
+            request("GET", "/value/before-ws")
+            + f"GET {path} HTTP/1.1\r\nHost: localhost\r\n".encode("ascii")
             + b"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
             + b"Sec-WebSocket-Key: " + key + b"\r\n\r\n"
         )
+        expect_response(wire, b"value:before-ws\n")
         status, headers = wire.head()
         accept = base64.b64encode(
             hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
@@ -461,7 +512,9 @@ class Upstream(BaseHTTPRequestHandler):
 def proxy(port: int) -> None:
     payload = bytes(range(256)) * 300
     with Wire(port) as wire:
-        wire.send(request("POST", "/proxy?mode=smoke", payload, close=True))
+        wire.send(request("GET", "/value/before-proxy")
+                  + request("POST", "/proxy?mode=smoke", payload, close=True))
+        expect_response(wire, b"value:before-proxy\n")
         headers = expect_response(wire, b"upstream:/proxy?mode=smoke\n" + payload, status=201)
         require(headers.get(b"x-smoke-upstream") == b"yes", "proxy lost upstream header")
         wire.eof()
@@ -506,7 +559,7 @@ def shutdown(port: int, child: subprocess.Popen[bytes]) -> None:
         pass
 
 
-def run(executable: Path) -> None:
+def run(executable: Path, *, synchronous: bool = False) -> None:
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     upstream.daemon_threads = False
     upstream_thread = threading.Thread(target=upstream.serve_forever, name="smoke-upstream")
@@ -518,7 +571,8 @@ def run(executable: Path) -> None:
             static_path.write_bytes(static_data)
             with tempfile.TemporaryFile() as stderr:
                 child = subprocess.Popen(
-                    [str(executable), str(upstream.server_port), str(static_path)],
+                    [str(executable), str(upstream.server_port), str(static_path)]
+                    + (["synchronous"] if synchronous else []),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=stderr,
@@ -556,6 +610,7 @@ def run(executable: Path) -> None:
                             "large body, disk file, stream and SSE",
                             lambda: large_file_and_streams(port, static_data),
                         ),
+                        ("bounded mixed pipeline and error boundaries", lambda: mixed_pipeline(port)),
                         ("WebSocket echo and close", lambda: websocket(port, "/ws", worker=False)),
                         ("worker WebSocket echo", lambda: websocket(port, "/ws-worker", worker=True)),
                         ("HTTP upstream proxy", lambda: proxy(port)),
@@ -596,5 +651,7 @@ def run(executable: Path) -> None:
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: python tests/http/smoke.py PATH_TO_MOX_HTTP_SMOKE")
-    run(Path(sys.argv[1]).resolve(strict=True))
+    executable = Path(sys.argv[1]).resolve(strict=True)
+    run(executable)
+    run(executable, synchronous=True)
     print("HTTP io-core smoke passed", flush=True)

@@ -9,7 +9,7 @@ Windows uses IOCP; macOS and FreeBSD use kqueue. The framework integrates the sa
 | Capability | Public entry point | Verification |
 | --- | --- | --- |
 | Static, parameter and wildcard routes; method and HEAD handling; route groups | `mox.router` | Router unit tests and `tests/http/smoke.py` |
-| Per-request state, application state and path/query access | `mox.Context` | Context and router unit tests |
+| Per-request state, application state and path/query access | `mox.server.Context` | Context and router unit tests |
 | Typed JSON decoding/encoding and runtime redirects | `Context.json`, `Response.json`, `Response.redirectTo` | Context/response unit tests and HTTP smoke |
 | URLencoded forms and cookie access | `Context.form`, `formDecoded`, `requireForm`, `cookie` | Context unit tests and HTTP smoke |
 | Complete request bodies and bounded streaming uploads | `Route.on_body` | Split Content-Length/chunked, malformed framing, EOF, keepalive and limits in HTTP smoke |
