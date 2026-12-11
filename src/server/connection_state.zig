@@ -24,6 +24,13 @@ pub const Transport = struct {
     closing: bool = false,
     receiving: bool = false,
     sending: bool = false,
+    /// One speculative read uses scratch independently of the copied response batch.
+    read_ahead: bool = false,
+    read_ahead_id: ?t.OpId = null,
+    read_ahead_timed_out: bool = false,
+    /// Its idle deadline starts only after the preceding send completes.
+    read_ahead_deadline: ?u64 = null,
+    read_eof: bool = false,
     input: std.ArrayListUnmanaged(u8) = .empty,
     input_offset: usize = 0,
     output: std.ArrayListUnmanaged(u8) = .empty,

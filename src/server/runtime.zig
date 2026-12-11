@@ -203,7 +203,10 @@ const Server = struct {
         }
 
         fn receive(c: *Connection) !void {
-            if (c.transport.closing or c.transport.receiving) {
+            if (c.transport.closing or c.transport.receiving) return;
+            // A read-side EOF must not truncate responses to complete buffered requests.
+            if (c.transport.read_eof) {
+                if (c.batch.len == 0 and !c.transport.sending) c.close();
                 return;
             }
             // Flush completed responses before waiting for more request bytes.
@@ -211,6 +214,50 @@ const Server = struct {
             _ = try c.server.loop.recv(c.transport.handle.?, &c.transport.scratch, c.options());
             c.transport.pending += 1;
             c.transport.receiving = true;
+        }
+
+        fn canReadAhead(c: *Connection) bool {
+            return c.transport.sending and c.batch.len != 0 and !c.batch.close_after and
+                !c.server.draining and !c.transport.closing and !c.transport.receiving and
+                !c.transport.read_eof and c.mode == .reading and c.input().len == 0 and
+                c.request_state.request == null and c.deferred_dispatch == null and
+                !c.worker.active;
+        }
+
+        fn readAheadDeadline(c: *Connection, now: u64) ?u64 {
+            if (c.transport.closing) return null;
+            const deadline = c.transport.read_ahead_deadline orelse return null;
+            if (now >= deadline) {
+                // Cancellation retires the read borrow without discarding a success that
+                // already reached the native/adapter completion queue before expiry.
+                c.transport.read_ahead_deadline = null;
+                c.transport.read_ahead_timed_out = c.server.loop.cancel(
+                    c.transport.read_ahead_id.?,
+                ) catch |err| {
+                    c.closeWithError(err);
+                    return null;
+                } == .requested;
+                return null;
+            }
+            return deadline;
+        }
+
+        fn readAhead(c: *Connection) !void {
+            if (!c.canReadAhead()) return;
+            // The previous request's deadline belongs to SEND. The next idle interval starts
+            // after delivery; until then SEND bounds progress and close cancels this read.
+            const id = c.server.loop.recv(c.transport.handle.?, &c.transport.scratch, .{
+                .tag = @intFromPtr(c),
+            }) catch |err| {
+                // Speculation must not turn temporary operation pressure into a failed send.
+                if (err == error.Capacity) return;
+                return err;
+            };
+            c.transport.pending += 1;
+            c.transport.receiving = true;
+            c.transport.read_ahead = true;
+            c.transport.read_ahead_id = id;
+            c.transport.read_ahead_timed_out = false;
         }
 
         fn flush(c: *Connection) !void {
@@ -228,6 +275,7 @@ const Server = struct {
             _ = try c.server.loop.sendAll(c.transport.handle.?, c.transport.tx.items, submit_options);
             c.transport.pending += 1;
             c.transport.sending = true;
+            try c.readAhead();
         }
 
         fn closeHandle(c: *Connection, handle: *?t.Handle) void {
@@ -924,6 +972,11 @@ const Server = struct {
                 const close_after = c.batch.close_after;
                 c.finishBatch(true);
                 c.batch.close_after = false;
+                if (c.transport.read_ahead and c.transport.receiving and
+                    c.server.config.idle_timeout_ms != 0)
+                {
+                    c.transport.read_ahead_deadline = c.options().deadline;
+                }
                 if (close_after or (c.server.draining and c.deferred_dispatch == null and
                     c.request_state.request == null))
                 {
@@ -1374,7 +1427,21 @@ const Server = struct {
         }
 
         fn completeClient(c: *Connection, result: t.Completion) !void {
-            if (result.status != .ok and !(result.kind == .read and result.status == .eof)) {
+            const read_timed_out = result.kind == .recv and c.transport.read_ahead_timed_out and
+                result.status == .canceled;
+            if (result.kind == .recv) {
+                c.transport.receiving = false;
+                c.transport.read_ahead = false;
+                c.transport.read_ahead_deadline = null;
+                c.transport.read_ahead_id = null;
+                c.transport.read_ahead_timed_out = false;
+            }
+            if (read_timed_out) {
+                c.closeWithError(error.TimedOut);
+                return;
+            }
+            const eof = (result.kind == .read or result.kind == .recv) and result.status == .eof;
+            if (result.status != .ok and !eof) {
                 result.check() catch |err| c.recordError(err);
                 if (result.kind == .open and result.status != .timed_out and
                     result.status != .canceled)
@@ -1387,9 +1454,18 @@ const Server = struct {
             }
             switch (result.kind) {
                 .recv => {
-                    c.transport.receiving = false;
+                    if (result.bytes == 0 or result.status == .eof) {
+                        c.transport.read_eof = true;
+                    }
                     if (result.bytes == 0) {
-                        c.close();
+                        // A peer may half-close as soon as its last request is written.
+                        // SEND still owns the batch and its admission/observation entries.
+                        if (c.transport.sending and c.batch.len != 0) return;
+                        if (c.mode == .reading and c.input().len != 0) {
+                            try c.process();
+                        } else {
+                            c.close();
+                        }
                         return;
                     }
                     if (c.mode == .sse) {
@@ -1407,6 +1483,9 @@ const Server = struct {
                         c.allocator(),
                         c.transport.scratch[0..result.bytes],
                     );
+                    // At most one scratch-sized read can arrive while the copied batch is
+                    // sending. Do not parse, acquire admission or pin input until SEND retires.
+                    if (c.transport.sending and c.batch.len != 0) return;
                     if (c.mode == .websocket) {
                         try c.processWs();
                     } else {
@@ -1626,7 +1705,13 @@ const Server = struct {
                 self.beginDrain(true);
             }
             const memory_pressure = self.budget.isUnderPressure();
+            var poll_until = self.loop.now() + 20_000_000;
             for (self.connections.items) |c| {
+                if (c.transport.read_ahead_deadline != null) {
+                    if (c.readAheadDeadline(self.loop.now())) |deadline| {
+                        poll_until = @min(poll_until, deadline);
+                    }
+                }
                 // Pending receives use scratch, not idle arena storage. A
                 // parsed request or worker still pins its arena until finish.
                 if (memory_pressure and !c.transport.closing and c.mode == .reading and
@@ -1648,7 +1733,7 @@ const Server = struct {
             var results: [128]t.Completion = undefined;
             const count = self.loop.poll(
                 &results,
-                .{ .until = self.loop.now() + 20_000_000 },
+                .{ .until = poll_until },
             ) catch |err| {
                 const detail = self.loop.failure();
                 failure = err;
@@ -2985,4 +3070,531 @@ test "deferred stream survives batch retirement and closes once on header alloca
     try std.testing.expectEqual(@as(u64, 1), collector.completed_requests.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 1), collector.aborted_requests.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), collector.active_requests.load(.monotonic));
+}
+
+// Real handles keep submission and retirement contracts in these tests; terminal results
+// for the initial batch/read are injected to choose both completion orders deterministically.
+fn testReadAheadConnection(server: *Server) !struct { c: *Server.Connection, client: t.Handle } {
+    const listener = server.listener.?;
+    const client = try server.loop.openStream(.ipv4);
+    _ = try server.loop.accept(listener, .{});
+    _ = try server.loop.connect(client, try server.loop.localAddress(listener), .{});
+    var peer: ?t.Handle = null;
+    const deadline = server.loop.now() + 5_000_000_000;
+    for (0..2) |_| {
+        var results: [1]t.Completion = undefined;
+        if (try server.loop.poll(&results, .{ .until = deadline }) == 0)
+            return error.TestTimedOut;
+        try results[0].check();
+        if (results[0].kind == .accept) peer = results[0].accepted;
+    }
+    const gpa = server.budget.allocator();
+    const c = try gpa.create(Server.Connection);
+    c.* = .{
+        .server = server,
+        .transport = .{ .handle = peer.?, .sending = true },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(gpa) },
+        .batching = true,
+    };
+    try server.connections.append(gpa, c);
+    if (server.config.metrics) |collector| collector.connectionOpened();
+    try c.transport.input.appendSlice(gpa, "GET /first HTTP/1.1\r\nHost: x\r\n\r\n");
+    try c.processOne();
+    std.mem.swap(std.ArrayListUnmanaged(u8), &c.transport.output, &c.transport.tx);
+    return .{ .c = c, .client = client };
+}
+
+fn testCloseReadAheadClient(server: *Server, client: t.Handle) void {
+    server.loop.close(client, .{}) catch unreachable;
+    server.listener_pending += 1;
+}
+
+test "read ahead defers dispatch and admission until send in either completion order" {
+    for ([_]bool{ false, true }) |receive_first| {
+        var collector: @import("metrics.zig").Collector = .{};
+        var server: Server = undefined;
+        try server.init(.{
+            .gpa = std.testing.allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{},
+            .executor = .disabled,
+            .max_connections = 1,
+            .max_inflight_requests = 1,
+            .metrics = &collector,
+        });
+        defer server.deinit();
+        const pair = try testReadAheadConnection(&server);
+        defer testCloseReadAheadClient(&server, pair.client);
+        const c = pair.c;
+        try std.testing.expect(c.canReadAhead());
+        const send_deadline = c.batch.deadline;
+        c.transport.receiving = true;
+        c.transport.read_ahead = true;
+        const request = "GET /second HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        @memcpy(c.transport.scratch[0..request.len], request);
+        const received: t.Completion = .{
+            .id = null,
+            .handle = c.transport.handle.?,
+            .kind = .recv,
+            .status = .ok,
+            .bytes = request.len,
+        };
+        const sent: t.Completion = .{
+            .id = null,
+            .handle = c.transport.handle.?,
+            .kind = .send,
+            .status = .ok,
+        };
+        if (receive_first) {
+            try c.completeClient(received);
+            try std.testing.expectEqualStrings(request, c.input());
+            try std.testing.expect(c.request_state.request == null);
+            try std.testing.expectEqual(send_deadline, c.batch.deadline);
+            try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+            try std.testing.expectEqual(@as(u64, 0), collector.completed_requests.load(.monotonic));
+            try std.testing.expect(!c.transport.receiving);
+            try std.testing.expect(!c.canReadAhead());
+            try c.completeClient(sent);
+        } else {
+            const before = server.loop.now();
+            try c.completeClient(sent);
+            try std.testing.expect(c.transport.receiving);
+            try std.testing.expect(c.transport.read_ahead_deadline.? >= before + 60_000_000_000);
+            try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+            try c.completeClient(received);
+        }
+        try std.testing.expectEqual(@as(u64, 1), collector.completed_requests.load(.monotonic));
+        try std.testing.expectEqual(@as(u64, 0), collector.aborted_requests.load(.monotonic));
+        try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+        try std.testing.expectEqual(@as(usize, 1), c.batch.len);
+        try std.testing.expect(c.batch.close_after);
+        try std.testing.expect(c.transport.sending);
+        try std.testing.expect(c.transport.read_ahead_deadline == null);
+        try std.testing.expect(c.input().len == 0);
+        try std.testing.expect(std.mem.startsWith(u8, c.transport.tx.items, "HTTP/1.1 404"));
+    }
+}
+
+test "read ahead EOF preserves the preceding response and complete buffered requests" {
+    for ([_]bool{ false, true }) |with_request| {
+        var collector: @import("metrics.zig").Collector = .{};
+        var server: Server = undefined;
+        try server.init(.{
+            .gpa = std.testing.allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{},
+            .executor = .disabled,
+            .max_connections = 1,
+            .metrics = &collector,
+        });
+        defer server.deinit();
+        const pair = try testReadAheadConnection(&server);
+        defer testCloseReadAheadClient(&server, pair.client);
+        const c = pair.c;
+        c.transport.receiving = true;
+        c.transport.read_ahead = true;
+        const request = "GET /last HTTP/1.1\r\nHost: x\r\n\r\n";
+        @memcpy(c.transport.scratch[0..request.len], request);
+        try c.completeClient(.{
+            .id = null,
+            .handle = c.transport.handle.?,
+            .kind = .recv,
+            .status = .eof,
+            .bytes = if (with_request) request.len else 0,
+        });
+        try std.testing.expect(c.transport.read_eof);
+        try std.testing.expect(!c.transport.closing);
+        try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+        try std.testing.expectEqual(@as(u64, 0), collector.completed_requests.load(.monotonic));
+        try c.completeClient(.{
+            .id = null,
+            .handle = c.transport.handle.?,
+            .kind = .send,
+            .status = .ok,
+        });
+        try std.testing.expectEqual(@as(u64, 1), collector.completed_requests.load(.monotonic));
+        try std.testing.expectEqual(!with_request, c.transport.closing);
+        if (with_request) {
+            try std.testing.expectEqual(@as(usize, 1), c.batch.len);
+            try std.testing.expect(c.transport.sending);
+            try std.testing.expect(!c.canReadAhead());
+            var results: [1]t.Completion = undefined;
+            const deadline = server.loop.now() + 5_000_000_000;
+            try std.testing.expectEqual(
+                @as(usize, 1),
+                try server.loop.poll(&results, .{ .until = deadline }),
+            );
+            try std.testing.expectEqual(t.Kind.send, results[0].kind);
+            c.transport.pending -= 1;
+            try c.completed(results[0]);
+            try std.testing.expect(c.transport.closing);
+            try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+            try std.testing.expectEqual(@as(u64, 2), collector.completed_requests.load(.monotonic));
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+        }
+    }
+}
+
+test "read ahead cancellation and timeout retain admission until terminal retirement" {
+    for ([_]t.Status{ .canceled, .timed_out }) |status| {
+        var collector: @import("metrics.zig").Collector = .{};
+        var server: Server = undefined;
+        try server.init(.{
+            .gpa = std.testing.allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{},
+            .executor = .disabled,
+            .max_connections = 1,
+            .metrics = &collector,
+        });
+        defer server.deinit();
+        const pair = try testReadAheadConnection(&server);
+        defer testCloseReadAheadClient(&server, pair.client);
+        const c = pair.c;
+        c.transport.receiving = true;
+        c.transport.read_ahead = true;
+        try c.completeClient(.{
+            .id = null,
+            .handle = c.transport.handle.?,
+            .kind = .recv,
+            .status = status,
+        });
+        try std.testing.expect(c.transport.closing);
+        try std.testing.expect(!c.transport.receiving);
+        try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+        try std.testing.expectEqual(@as(u64, 0), collector.aborted_requests.load(.monotonic));
+        try c.completed(.{
+            .id = null,
+            .handle = t.invalid_handle,
+            .kind = .send,
+            .status = .canceled,
+        });
+        c.finishBatch(false);
+        c.finishBatch(false);
+        try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+        try std.testing.expectEqual(@as(u64, 1), collector.aborted_requests.load(.monotonic));
+        try std.testing.expectEqual(@as(u64, 0), collector.completed_requests.load(.monotonic));
+    }
+}
+
+test "read ahead idle timeout starts after send and expires without a new read submission" {
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+        .idle_timeout_ms = 1,
+    });
+    defer server.deinit();
+    const pair = try testReadAheadConnection(&server);
+    defer testCloseReadAheadClient(&server, pair.client);
+    const c = pair.c;
+    try c.readAhead();
+    try std.testing.expect(c.transport.read_ahead_deadline == null);
+    try c.completeClient(.{
+        .id = null,
+        .handle = c.transport.handle.?,
+        .kind = .send,
+        .status = .ok,
+    });
+    const deadline = c.transport.read_ahead_deadline.?;
+    try std.testing.expectEqual(@as(?u64, deadline), c.readAheadDeadline(deadline - 1));
+    try std.testing.expect(!c.transport.closing);
+    try std.testing.expectEqual(@as(?u64, null), c.readAheadDeadline(deadline));
+    try std.testing.expect(!c.transport.closing);
+    try std.testing.expect(c.transport.read_ahead_timed_out);
+    try std.testing.expect(c.transport.read_ahead_deadline == null);
+    try std.testing.expectEqual(@as(?u64, null), c.readAheadDeadline(deadline + 1));
+    var results: [1]t.Completion = undefined;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try server.loop.poll(&results, .{ .until = server.loop.now() + 5_000_000_000 }),
+    );
+    try std.testing.expectEqual(t.Kind.recv, results[0].kind);
+    c.transport.pending -= 1;
+    try c.completed(results[0]);
+    try std.testing.expect(c.transport.closing);
+    try std.testing.expectEqualStrings("TimedOut", c.request_state.observation.error_name.?);
+}
+
+test "read ahead excludes pinned requests buffered input deferred dispatch and closing modes" {
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+    });
+    defer server.deinit();
+    const pair = try testReadAheadConnection(&server);
+    defer testCloseReadAheadClient(&server, pair.client);
+    const c = pair.c;
+    try std.testing.expect(c.canReadAhead());
+    c.batch.close_after = true;
+    try std.testing.expect(!c.canReadAhead());
+    c.batch.close_after = false;
+    server.draining = true;
+    try std.testing.expect(!c.canReadAhead());
+    server.draining = false;
+    c.worker.active = true;
+    try std.testing.expect(!c.canReadAhead());
+    c.worker.active = false;
+    c.deferred_dispatch = .{ .response = .{} };
+    try std.testing.expect(!c.canReadAhead());
+    c.deferred_dispatch = null;
+    for ([_]state.Mode{ .response, .stream, .file, .websocket, .sse, .proxy }) |mode| {
+        c.mode = mode;
+        try std.testing.expect(!c.canReadAhead());
+    }
+    c.mode = .reading;
+    try c.transport.input.appendSlice(c.allocator(), "GET /pinned HTTP/1.1\r\nHost: x\r\n\r\n");
+    try std.testing.expect(!c.canReadAhead());
+    try std.testing.expect(try c.readHead());
+    try std.testing.expect(c.input().len == 0);
+    try std.testing.expect(!c.canReadAhead());
+}
+
+test "partial read ahead keeps batch admission until delivery then resumes bounded input" {
+    for ([_]usize{ 1, 2 }) |limit| {
+        var collector: @import("metrics.zig").Collector = .{};
+        var server: Server = undefined;
+        try server.init(.{
+            .gpa = std.testing.allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{},
+            .executor = .disabled,
+            .max_connections = 1,
+            .max_inflight_requests = limit,
+            .metrics = &collector,
+        });
+        defer server.deinit();
+        const pair = try testReadAheadConnection(&server);
+        defer testCloseReadAheadClient(&server, pair.client);
+        const c = pair.c;
+        if (limit == 2) {
+            try c.transport.input.appendSlice(c.allocator(), "GET /batch HTTP/1.1\r\nHost: x\r\n\r\n");
+            try c.processOne();
+            try c.transport.tx.appendSlice(c.allocator(), c.transport.output.items);
+            c.transport.output.clearRetainingCapacity();
+        }
+        try std.testing.expectEqual(limit, c.batch.len);
+        const prefix = "GET /partial HTTP/1.1\r\nHost:";
+        @memcpy(c.transport.scratch[0..prefix.len], prefix);
+        c.transport.receiving = true;
+        c.transport.read_ahead = true;
+        try c.completeClient(.{
+            .id = null,
+            .handle = c.transport.handle.?,
+            .kind = .recv,
+            .status = .ok,
+            .bytes = prefix.len,
+        });
+        try std.testing.expectEqualStrings(prefix, c.input());
+        try std.testing.expect(c.request_state.request == null);
+        try std.testing.expectEqual(limit, server.admission.active);
+        try std.testing.expectEqual(limit, c.batch.len);
+        try std.testing.expectEqual(@as(u64, 0), collector.completed_requests.load(.monotonic));
+        try std.testing.expect(!c.transport.receiving);
+        try c.completeClient(.{
+            .id = null,
+            .handle = c.transport.handle.?,
+            .kind = .send,
+            .status = .ok,
+        });
+        try std.testing.expect(c.transport.receiving);
+        try std.testing.expect(!c.transport.read_ahead);
+        try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+        try std.testing.expectEqual(@as(u64, @intCast(limit)), collector.completed_requests.load(.monotonic));
+        try std.testing.expectEqualStrings(prefix, c.input());
+        // Complete the real continuation read, so close must retire both live operations.
+        const suffix = " x\r\nConnection: close\r\n\r\n";
+        _ = try server.loop.sendAll(pair.client, suffix, .{});
+        server.listener_pending += 1;
+        const deadline = server.loop.now() + 5_000_000_000;
+        while (c.batch.len == 0) {
+            var results: [1]t.Completion = undefined;
+            if (try server.loop.poll(&results, .{ .until = deadline }) == 0)
+                return error.TestTimedOut;
+            if (results[0].tag == 0) {
+                server.listener_pending -= 1;
+                try results[0].check();
+            } else {
+                c.transport.pending -= 1;
+                try c.completed(results[0]);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+        try std.testing.expect(c.batch.close_after);
+        try std.testing.expectEqual(@as(u64, 0), collector.aborted_requests.load(.monotonic));
+    }
+}
+
+test "read ahead allocation failure closes without releasing batch or its borrowed send" {
+    var collector: @import("metrics.zig").Collector = .{};
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+        .metrics = &collector,
+    });
+    defer server.deinit();
+    const pair = try testReadAheadConnection(&server);
+    defer testCloseReadAheadClient(&server, pair.client);
+    const c = pair.c;
+    // Force real input growth while SEND still owns its separate tx allocation.
+    c.transport.input.deinit(c.allocator());
+    c.transport.input = .empty;
+    server.budget.limit = server.budget.used;
+    c.transport.receiving = true;
+    c.transport.read_ahead = true;
+    @memset(&c.transport.scratch, 'x');
+    const tx = c.transport.tx.items;
+    c.completeClient(.{
+        .id = null,
+        .handle = c.transport.handle.?,
+        .kind = .recv,
+        .status = .ok,
+        .bytes = c.transport.scratch.len,
+    }) catch |err| c.closeWithError(err);
+    try std.testing.expect(c.transport.closing);
+    try std.testing.expect(!c.transport.receiving);
+    try std.testing.expectEqualStrings("OutOfMemory", c.request_state.observation.error_name.?);
+    try std.testing.expectEqual(tx.ptr, c.transport.tx.items.ptr);
+    try std.testing.expectEqual(tx.len, c.transport.tx.items.len);
+    try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+    try std.testing.expectEqual(@as(u64, 0), collector.aborted_requests.load(.monotonic));
+    // Reap cannot release admission/storage until the close result retires the handle.
+    server.reap();
+    try std.testing.expectEqual(@as(usize, 1), server.connections.items.len);
+    try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+}
+
+test "queued read ahead success wins expiry after the preceding send completes" {
+    const Clock = struct {
+        fn read(raw: ?*anyopaque) error{ ClockUnavailable, ClockOverflow, ClockRegression }!u64 {
+            const value: *u64 = @ptrCast(@alignCast(raw.?));
+            return value.*;
+        }
+    };
+    for ([_]bool{ false, true }) |adapter_queued| {
+        var collector: @import("metrics.zig").Collector = .{};
+        var server: Server = undefined;
+        try server.init(.{
+            .gpa = std.testing.allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{},
+            .executor = .disabled,
+            .max_connections = 1,
+            .max_inflight_requests = 1,
+            .metrics = &collector,
+        });
+        defer server.deinit();
+        const pair = try testReadAheadConnection(&server);
+        defer testCloseReadAheadClient(&server, pair.client);
+        const c = pair.c;
+        var clock_value = server.loop.now();
+        server.loop.runtime.clock = .{ .context = &clock_value, .read = Clock.read };
+        try c.readAhead();
+        const id = c.transport.read_ahead_id.?;
+        _ = try server.loop.sendAll(
+            pair.client,
+            "GET /queued HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .{},
+        );
+        server.listener_pending += 1;
+        const wait_until = io.wallTimeMs() + 5000;
+        while (true) {
+            if (adapter_queued and server.loop.operations[id.index].state == .done) break;
+            if (!adapter_queued and
+                server.loop.runtime.loop.operations.counts().completed >= 2) break;
+            if (io.wallTimeMs() >= wait_until) return error.TestTimedOut;
+            // Collect real kernel completions without handing the receive to the server.
+            try server.loop.runtime.runOnce(20_000_000);
+            if (adapter_queued) _ = try server.loop.poll(&.{}, .none);
+        }
+        if (adapter_queued) {
+            try std.testing.expectEqual(t.Status.ok, server.loop.operations[id.index].result.status);
+        }
+        try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+        // SEND's callback and expiry run before this already-successful RECV is delivered.
+        try c.completeClient(.{
+            .id = null,
+            .handle = c.transport.handle.?,
+            .kind = .send,
+            .status = .ok,
+        });
+        const deadline = c.transport.read_ahead_deadline.?;
+        try std.testing.expect(server.loop.now() < deadline);
+        clock_value = deadline + 1;
+        try std.testing.expectEqual(@as(?u64, null), c.readAheadDeadline(server.loop.now()));
+        try std.testing.expect(!c.transport.closing);
+        try std.testing.expect(!c.transport.read_ahead_timed_out);
+        while (c.batch.len == 0) {
+            var results: [1]t.Completion = undefined;
+            if (try server.loop.poll(&results, .{ .until = server.loop.now() + 5_000_000_000 }) == 0)
+                return error.TestTimedOut;
+            if (results[0].tag == 0) {
+                server.listener_pending -= 1;
+                try results[0].check();
+            } else {
+                try std.testing.expectEqual(t.Kind.recv, results[0].kind);
+                try std.testing.expectEqual(t.Status.ok, results[0].status);
+                c.transport.pending -= 1;
+                try c.completed(results[0]);
+            }
+        }
+        try std.testing.expect(!c.transport.closing);
+        try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+        try std.testing.expectEqual(@as(u64, 1), collector.completed_requests.load(.monotonic));
+        try std.testing.expectEqual(@as(u64, 0), collector.aborted_requests.load(.monotonic));
+        try std.testing.expect(c.request_state.observation.error_name == null);
+        try std.testing.expect(c.batch.close_after);
+    }
+}
+
+test "send timeout cancels a live speculative read before batch storage is reclaimed" {
+    var collector: @import("metrics.zig").Collector = .{};
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+        .metrics = &collector,
+    });
+    var initialized = true;
+    defer if (initialized) server.deinit();
+    const pair = try testReadAheadConnection(&server);
+    const c = pair.c;
+    try c.readAhead();
+    try std.testing.expect(c.transport.receiving and c.transport.read_ahead);
+    try std.testing.expectEqual(@as(usize, 1), c.transport.pending);
+    try c.completeClient(.{
+        .id = null,
+        .handle = c.transport.handle.?,
+        .kind = .send,
+        .status = .timed_out,
+        .bytes = 10,
+    });
+    try std.testing.expect(c.transport.closing);
+    try std.testing.expectEqual(@as(usize, 2), c.transport.pending);
+    server.reap();
+    try std.testing.expectEqual(@as(usize, 1), server.connections.items.len);
+    try std.testing.expectEqual(@as(usize, 1), server.admission.active);
+    try std.testing.expectEqual(@as(u64, 0), collector.aborted_requests.load(.monotonic));
+    testCloseReadAheadClient(&server, pair.client);
+    server.deinit();
+    initialized = false;
+    try std.testing.expectEqual(@as(usize, 0), server.budget.used);
+    try std.testing.expectEqual(@as(usize, 0), server.admission.active);
+    try std.testing.expectEqual(@as(u64, 1), collector.aborted_requests.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), collector.completed_requests.load(.monotonic));
 }
