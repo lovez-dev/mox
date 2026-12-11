@@ -20,7 +20,7 @@ pub const EpollPoller = epoll.Poller;
 pub const IocpPoller = iocp.Poller;
 pub const KqueuePoller = kqueue.Poller;
 
-/// Bounded native TCP loop using Linux epoll, Windows IOCP or BSD kqueue.
+/// Bounded native TCP loop using Linux io_uring, Windows IOCP or BSD kqueue.
 pub const NativeLoop = native.Loop;
 
 /// Fixed-capacity reusable byte storage for I/O operations.

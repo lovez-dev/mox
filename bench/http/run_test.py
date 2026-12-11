@@ -148,6 +148,11 @@ class ServerReadinessTests(unittest.TestCase):
             patch.object(RUNNER.socket, "create_connection") as connect,
             patch.object(RUNNER.os, "killpg", create=True) as kill,
             patch.object(RUNNER.signal, "SIGKILL", 9, create=True),
+            patch.object(
+                RUNNER,
+                "listener_evidence",
+                return_value={"listeners": [], "owners": [], "inspection_errors": []},
+            ),
             patch.object(RUNNER.time, "sleep"),
             patch.object(RUNNER.time, "monotonic", side_effect=lambda: next(clock)),
         ):
@@ -286,11 +291,108 @@ class ServerReadinessTests(unittest.TestCase):
             self.assertEqual(self.process.wait.call_count, 2)
 
     def test_listener_remaining_after_reap_fails_sample(self):
-        with self.harness([self.state()], listeners=[set(), {"999"}]):
+        with self.harness([self.state()], listeners=[set()] + [{"999"}] * 10):
             with self.assertRaisesRegex(RuntimeError, "remains after server exit"):
                 with RUNNER.server(self.binary, "axum", 0, self.directory):
                     pass
             self.process.wait.assert_called_once_with(timeout=5)
+
+
+class ServerCleanupTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def harness(self, listeners):
+        elapsed = [0.0]
+        snapshots = iter(listeners)
+        last = listeners[-1]
+        process = Mock(pid=4321, returncode=0)
+        process.poll.return_value = None
+        process.wait.return_value = 0
+
+        def sleep(seconds):
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, 0.05)
+            elapsed[0] += seconds
+
+        evidence = {
+            "listeners": [
+                {"protocol": "tcp", "local_address": "0100007F:1F90", "inode": "999"},
+            ],
+            "owners": [
+                {
+                    "pid": 7654,
+                    "executable": "/bin/other",
+                    "descriptors": {"3": "socket:[999]"},
+                },
+            ],
+            "inspection_errors": [],
+        }
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(RUNNER.time, "monotonic", side_effect=lambda: elapsed[0]),
+            patch.object(RUNNER.time, "sleep", side_effect=sleep) as sleeper,
+            patch.object(RUNNER.os, "killpg", create=True),
+            patch.object(RUNNER, "listener_inodes", side_effect=lambda: next(snapshots, last)),
+            patch.object(RUNNER, "listener_evidence", return_value=evidence) as inspect,
+        ):
+            yield process, Path(temporary), elapsed, sleeper, inspect
+
+    def test_immediate_release_needs_no_wait_and_persists_timing(self):
+        with self.harness([set()]) as (process, directory, elapsed, sleeper, inspect):
+            cleanup = RUNNER.stop_server(process, directory)
+            self.assertEqual(cleanup, json.loads((directory / "cleanup.json").read_text()))
+            self.assertTrue(cleanup["released"])
+            self.assertTrue(cleanup["reaped"])
+            self.assertEqual(cleanup["listener_wait_seconds"], 0)
+            self.assertEqual(cleanup["final_listener_inodes"], [])
+            self.assertEqual(elapsed[0], 0)
+            sleeper.assert_not_called()
+            inspect.assert_not_called()
+
+    def test_transient_listener_is_retried_after_reap_and_then_accepted(self):
+        with self.harness([{"123"}, {"123"}, set()]) as mocks:
+            process, directory, elapsed, _, inspect = mocks
+            cleanup = RUNNER.stop_server(process, directory)
+            process.wait.assert_called_once_with(timeout=5)
+            self.assertTrue(cleanup["released"])
+            self.assertEqual(cleanup["listener_checks"], 3)
+            self.assertAlmostEqual(cleanup["listener_wait_seconds"], 0.1)
+            self.assertAlmostEqual(elapsed[0], 0.1)
+            inspect.assert_not_called()
+
+    def test_persistent_listener_fails_at_bounded_deadline_and_persists_owner_evidence(self):
+        with self.harness([{"999"}]) as mocks:
+            process, directory, elapsed, _, inspect = mocks
+            with self.assertRaisesRegex(RuntimeError, "remains after server exit.*7654"):
+                RUNNER.stop_server(process, directory)
+            cleanup = json.loads((directory / "cleanup.json").read_text())
+            self.assertFalse(cleanup["released"])
+            self.assertTrue(cleanup["reaped"])
+            self.assertEqual(cleanup["final_listener_inodes"], ["999"])
+            self.assertEqual(cleanup["evidence"], inspect.return_value)
+            self.assertEqual(cleanup["elapsed_seconds"], 3)
+            self.assertEqual(cleanup["listener_wait_seconds"], 3)
+            self.assertEqual(elapsed[0], 3)
+            inspect.assert_called_once_with()
+
+    def test_listener_without_process_fd_still_fails(self):
+        with self.harness([{"999"}]) as (process, directory, _, _, inspect):
+            inspect.return_value["owners"] = []
+            with self.assertRaisesRegex(RuntimeError, "remains after server exit"):
+                RUNNER.stop_server(process, directory)
+            cleanup = json.loads((directory / "cleanup.json").read_text())
+            self.assertFalse(cleanup["released"])
+            self.assertEqual(cleanup["evidence"]["owners"], [])
+            self.assertEqual(cleanup["evidence"]["listeners"][0]["inode"], "999")
+
+    def test_reap_failure_persists_cleanup_error(self):
+        with self.harness([set()]) as (process, directory, _, _, _):
+            process.wait.side_effect = OSError("cannot reap child")
+            with self.assertRaisesRegex(OSError, "cannot reap child"):
+                RUNNER.stop_server(process, directory)
+            cleanup = json.loads((directory / "cleanup.json").read_text())
+            self.assertFalse(cleanup["reaped"])
+            self.assertFalse(cleanup["released"])
+            self.assertIn("cannot reap child", cleanup["error"])
 
 
 class ProcStateTests(unittest.TestCase):
@@ -314,6 +416,109 @@ class ProcStateTests(unittest.TestCase):
             ),
         ):
             self.assertEqual(RUNNER.listener_inodes(), {"123", "999"})
+            self.assertEqual(
+                RUNNER.listener_records(),
+                [
+                    {
+                        "protocol": "tcp",
+                        "local_address": "0100007F:1F90",
+                        "inode": "123",
+                        "uid": 1000,
+                    },
+                    {
+                        "protocol": "tcp6",
+                        "local_address": "00000000000000000000000000000000:1F90",
+                        "inode": "999",
+                        "uid": 1000,
+                    },
+                ],
+            )
+
+    def test_timeout_evidence_retains_listener_address_and_matching_owner_only(self):
+        listener = {
+            "protocol": "tcp6",
+            "local_address": "00000000000000000000000000000000:1F90",
+            "inode": "999",
+            "uid": 1000,
+        }
+        entries = {
+            "/proc": ["/proc/123", "/proc/456", "/proc/net", "/proc/789"],
+            "/proc/123/fd": ["/proc/123/fd/3", "/proc/123/fd/4"],
+            "/proc/456/fd": ["/proc/456/fd/3"],
+            "/proc/789/fd": ["/proc/789/fd/8"],
+        }
+        links = {
+            "/proc/123/fd/3": "socket:[999]",
+            "/proc/123/fd/4": "anon_inode:[io_uring]",
+            "/proc/123/exe": "/opt/server",
+            "/proc/456/fd/3": "socket:[111]",
+        }
+
+        def readlink(path):
+            if path.as_posix() == "/proc/789/fd/8":
+                raise FileNotFoundError("descriptor closed")
+            return links[path.as_posix()]
+
+        with (
+            patch.object(RUNNER, "listener_records", return_value=[listener]),
+            patch.object(
+                Path,
+                "iterdir",
+                autospec=True,
+                side_effect=lambda path: iter(map(Path, entries[path.as_posix()])),
+            ),
+            patch.object(RUNNER.os, "readlink", side_effect=readlink),
+        ):
+            evidence = RUNNER.listener_evidence()
+        self.assertEqual(evidence["listeners"], [listener])
+        self.assertEqual(
+            evidence["owners"],
+            [{"pid": 123, "executable": "/opt/server", "descriptors": {"3": "socket:[999]"}}],
+        )
+        self.assertEqual(evidence["inspection_errors"], [])
+
+    def test_owner_discovery_preserves_permission_errors_and_exited_process_races(self):
+        listener = {"protocol": "tcp", "local_address": "0100007F:1F90", "inode": "999"}
+
+        def entries(path):
+            name = path.as_posix()
+            if name == "/proc":
+                return iter(map(Path, ["/proc/123", "/proc/456", "/proc/789"]))
+            if name == "/proc/123/fd":
+                raise FileNotFoundError("process exited")
+            if name == "/proc/456/fd":
+                raise PermissionError("access denied")
+            return iter([Path("/proc/789/fd/3")])
+
+        def readlink(path):
+            if path.name == "exe":
+                raise FileNotFoundError("executable exited")
+            return "socket:[999]"
+
+        with (
+            patch.object(RUNNER, "listener_records", return_value=[listener]),
+            patch.object(Path, "iterdir", autospec=True, side_effect=entries),
+            patch.object(RUNNER.os, "readlink", side_effect=readlink),
+        ):
+            evidence = RUNNER.listener_evidence()
+        self.assertEqual(evidence["listeners"], [listener])
+        self.assertEqual(evidence["owners"][0]["pid"], 789)
+        self.assertIsNone(evidence["owners"][0]["executable"])
+        self.assertIn("executable exited", evidence["owners"][0]["executable_error"])
+        self.assertEqual(len(evidence["inspection_errors"]), 1)
+        self.assertIn("access denied", evidence["inspection_errors"][0]["error"])
+
+    def test_unreadable_process_table_does_not_discard_listener_evidence(self):
+        listener = {"protocol": "tcp", "local_address": "0100007F:1F90", "inode": "999"}
+        with (
+            patch.object(RUNNER, "listener_records", return_value=[listener]),
+            patch.object(Path, "iterdir", side_effect=PermissionError("proc denied")),
+        ):
+            evidence = RUNNER.listener_evidence()
+        self.assertEqual(evidence["listeners"], [listener])
+        self.assertEqual(evidence["owners"], [])
+        self.assertEqual(evidence["inspection_errors"][0]["path"], "/proc")
+        self.assertIn("proc denied", evidence["inspection_errors"][0]["error"])
 
     def test_listener_is_snapshotted_before_process_descriptors(self):
         events = []

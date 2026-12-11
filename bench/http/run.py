@@ -208,9 +208,9 @@ def report(
     return passed
 
 
-def listener_inodes() -> set[str]:
-    """Find every TCP listener on the benchmark port in this network namespace."""
-    inodes = set()
+def listener_records() -> list[dict]:
+    """Snapshot TCP listeners, retaining the kernel's address and inode evidence."""
+    listeners = []
     for protocol in ("tcp", "tcp6"):
         table = Path(f"/proc/net/{protocol}")
         if protocol == "tcp6" and not table.exists():
@@ -218,8 +218,64 @@ def listener_inodes() -> set[str]:
         for row in table.read_text().splitlines()[1:]:
             fields = row.split()
             if fields[3] == "0A" and int(fields[1].rsplit(":", 1)[1], 16) == 8080:
-                inodes.add(fields[9])
-    return inodes
+                listeners.append(
+                    {
+                        "protocol": protocol,
+                        "local_address": fields[1],
+                        "inode": fields[9],
+                        "uid": int(fields[7]),
+                    }
+                )
+    return listeners
+
+
+def listener_inodes() -> set[str]:
+    """Find every TCP listener on the benchmark port in this network namespace."""
+    return {listener["inode"] for listener in listener_records()}
+
+
+def listener_evidence() -> dict:
+    """Best-effort owner discovery; kernel-held sockets may have no process fd."""
+    listeners = listener_records()
+    targets = {f"socket:[{listener['inode']}]" for listener in listeners}
+    owners = []
+    errors = []
+    try:
+        processes = sorted(Path("/proc").iterdir())
+    except OSError as failure:
+        processes = []
+        errors.append({"path": "/proc", "error": str(failure)})
+    for process_path in processes:
+        if not process_path.name.isdigit():
+            continue
+        try:
+            descriptors = list((process_path / "fd").iterdir())
+        except FileNotFoundError:
+            continue
+        except OSError as failure:
+            errors.append({"path": str(process_path / "fd"), "error": str(failure)})
+            continue
+        matches = {}
+        for descriptor in descriptors:
+            try:
+                target = os.readlink(descriptor)
+            except FileNotFoundError:
+                continue
+            except OSError as failure:
+                errors.append({"path": str(descriptor), "error": str(failure)})
+                continue
+            if target in targets:
+                matches[descriptor.name] = target
+        if not matches:
+            continue
+        owner = {"pid": int(process_path.name), "descriptors": matches}
+        try:
+            owner["executable"] = os.readlink(process_path / "exe")
+        except OSError as failure:
+            owner["executable"] = None
+            owner["executable_error"] = str(failure)
+        owners.append(owner)
+    return {"listeners": listeners, "owners": owners, "inspection_errors": errors}
 
 
 def server_state(pid: int) -> dict:
@@ -252,23 +308,63 @@ def owns_listeners(state: dict) -> bool:
     return bool(listeners) and listeners <= sockets
 
 
-def stop_server(process) -> None:
-    # Always reap before another sample can start, including an already-exited child.
-    if process.poll() is None:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+def stop_server(process, directory: Path) -> dict:
+    started = time.monotonic()
+    cleanup = {
+        "pid": process.pid,
+        "listener_timeout_seconds": 3.0,
+        "listener_poll_seconds": 0.05,
+        "forced_kill": False,
+        "reaped": False,
+        "listener_checks": 0,
+        "released": False,
+    }
     try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
+        # Always reap before another sample can start, including an already-exited child.
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=5)
-    if listener_inodes():
-        raise RuntimeError("Benchmark listener remains after server exit")
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cleanup["forced_kill"] = True
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
+        cleanup["reaped"] = True
+        cleanup["return_code"] = process.returncode
+        reaped_at = time.monotonic()
+        cleanup["reap_seconds"] = reaped_at - started
+        deadline = reaped_at + cleanup["listener_timeout_seconds"]
+        # io_uring can retain socket references briefly after the child is reaped.
+        # This grace period is outside measurement and applies equally to every server.
+        while True:
+            listeners = listener_inodes()
+            cleanup["listener_checks"] += 1
+            cleanup["final_listener_inodes"] = sorted(listeners)
+            cleanup["listener_wait_seconds"] = time.monotonic() - reaped_at
+            if not listeners:
+                cleanup["released"] = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                cleanup["evidence"] = listener_evidence()
+                raise RuntimeError(
+                    "Benchmark listener remains after server exit: "
+                    + json.dumps(cleanup["evidence"], sort_keys=True)
+                )
+            time.sleep(min(cleanup["listener_poll_seconds"], remaining))
+    except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
+        cleanup["error"] = str(failure)
+        raise
+    finally:
+        cleanup["elapsed_seconds"] = time.monotonic() - started
+        (directory / "cleanup.json").write_text(json.dumps(cleanup, indent=2))
+    return cleanup
 
 
 @contextlib.contextmanager
@@ -319,7 +415,7 @@ def server(binary: Path, framework: str, cpu: int, directory: Path):
                 time.sleep(0.05)
             yield process
         finally:
-            stop_server(process)
+            stop_server(process, directory)
 
 
 def load(
@@ -527,6 +623,9 @@ def main() -> int:
                     "first_error": str(failure),
                 }
             )
+        cleanup_path = directory / "cleanup.json"
+        if cleanup_path.exists():
+            sample["cleanup"] = json.loads(cleanup_path.read_text())
         samples.append(sample)
         (directory / "sample.json").write_text(json.dumps(sample, indent=2))
         with (args.output / "samples.jsonl").open("a") as output:

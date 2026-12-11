@@ -31,6 +31,50 @@ fn value(ctx: *mox.server.Context) !mox.response.Response {
     return .{ .body = try std.fmt.allocPrint(ctx.gpa, "value:{s}\n", .{ctx.param("id").?}) };
 }
 
+fn jsonRoundTrip(ctx: *mox.server.Context) !mox.response.Response {
+    const Payload = struct { message: []const u8, count: u32 };
+    const parsed = try ctx.json(Payload);
+    defer parsed.deinit();
+    return mox.response.Response.json(ctx.gpa, .{
+        .message = parsed.value.message,
+        .next = parsed.value.count + 1,
+        .accepted = true,
+    });
+}
+
+fn formValues(ctx: *mox.server.Context) !mox.response.Response {
+    return mox.response.Response.json(ctx.gpa, .{
+        .raw = try ctx.requireForm("value"),
+        .decoded = try ctx.formDecoded("value"),
+        .duplicate = try ctx.formDecoded("duplicate"),
+        .empty = try ctx.formDecoded("empty"),
+        .bare = try ctx.form("bare"),
+        .missing = try ctx.form("missing"),
+        .encoded_name = try ctx.formDecoded("field name"),
+    });
+}
+
+fn cookieValue(ctx: *mox.server.Context) !mox.response.Response {
+    // Return the borrowed header slice directly: its request must survive queued sends.
+    return .{
+        .body = ctx.cookie(ctx.param("name").?) orelse return error.MissingCookie,
+        .content_type = "application/octet-stream",
+    };
+}
+
+fn redirectStatic(_: *mox.server.Context) !mox.response.Response {
+    return mox.response.Response.redirect("/value/static", .see_other);
+}
+
+fn redirectDynamic(ctx: *mox.server.Context) !mox.response.Response {
+    const target = try std.fmt.allocPrint(
+        ctx.gpa,
+        "/value/{s}?from=redirect",
+        .{ctx.param("id").?},
+    );
+    return mox.response.Response.redirectTo(ctx.gpa, target, .temporary_redirect);
+}
+
 const Upload = struct {
     initialized: std.atomic.Value(usize) = .init(0),
     deinitialized: std.atomic.Value(usize) = .init(0),
@@ -283,6 +327,11 @@ pub fn main(init: std.process.Init) !void {
         .{ .method = .GET, .path = "/", .handler = index },
         .{ .method = .POST, .path = "/echo", .handler = echo },
         .{ .method = .GET, .path = "/value/:id", .handler = value },
+        .{ .method = .POST, .path = "/json", .handler = jsonRoundTrip },
+        .{ .method = .POST, .path = "/form", .handler = formValues },
+        .{ .method = .GET, .path = "/cookie/:name", .handler = cookieValue },
+        .{ .method = .GET, .path = "/redirect", .handler = redirectStatic },
+        .{ .method = .GET, .path = "/redirect/:id", .handler = redirectDynamic },
         .{ .method = .GET, .path = "/upload-state/:id", .handler = uploadStatus },
         .{ .method = .GET, .path = "/auth-upload-state/:id", .handler = authUploadStatus },
         .{

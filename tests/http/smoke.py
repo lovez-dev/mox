@@ -13,6 +13,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import queue
@@ -135,12 +136,19 @@ class Wire:
         return first & 0x0F, self.take(length)
 
 
-def request(method: str, path: str, body: bytes = b"", *, close: bool = False) -> bytes:
+def request(
+    method: str,
+    path: str,
+    body: bytes = b"",
+    *,
+    close: bool = False,
+    headers: bytes = b"",
+) -> bytes:
     connection = "close" if close else "keep-alive"
     return (
         f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n"
-        f"Connection: {connection}\r\nContent-Length: {len(body)}\r\n\r\n"
-    ).encode("ascii") + body
+        f"Connection: {connection}\r\nContent-Length: {len(body)}\r\n"
+    ).encode("ascii") + headers + b"\r\n" + body
 
 
 def expect_response(wire: Wire, expected: bytes, status: int = 200) -> dict[bytes, bytes]:
@@ -161,6 +169,97 @@ def keepalive_pipeline(port: int) -> None:
         wire.send(request("GET", "/") + request("GET", "/", close=True))
         expect_response(wire, HELLO)
         expect_response(wire, HELLO)
+        wire.eof()
+
+
+def application_helpers(port: int) -> None:
+    def fixed_response(
+        wire: Wire, expected_status: int = 200
+    ) -> tuple[dict[bytes, bytes], bytes]:
+        status, headers, body = wire.response()
+        require(status == expected_status, f"helper status: {status}, body: {body!r}")
+        require(b"transfer-encoding" not in headers, "fixed helper response was chunked")
+        require(
+            headers.get(b"content-length") == str(len(body)).encode("ascii"),
+            "helper Content-Length does not match body",
+        )
+        require(headers.get(b"connection", b"").lower() != b"close", "helper disabled keepalive")
+        return headers, body
+
+    def json_response(wire: Wire, expected: object) -> None:
+        headers, body = fixed_response(wire)
+        require(
+            headers.get(b"content-type") == b"application/json; charset=utf-8",
+            "helper JSON content type mismatch",
+        )
+        require(json.loads(body) == expected, f"helper JSON mismatch: {body!r}")
+
+    form = (
+        b"value=hello+world%2B%26%3D%25%00&duplicate=first&duplicate=second"
+        b"&empty=&bare&field+name=encoded%20name&field%20name=ignored"
+    )
+    expected_form = {
+        "raw": "hello+world%2B%26%3D%25%00",
+        "decoded": "hello world+&=%\x00",
+        "duplicate": "first",
+        "empty": "",
+        "bare": "",
+        "missing": None,
+        "encoded_name": "encoded name",
+    }
+    with Wire(port) as wire:
+        # Parse escaped JSON and retain the connection for the subsequent mixed pipeline.
+        wire.send(request(
+            "POST", "/json", b'{"message":"line\\n\\u96ea","count":6}',
+            headers=b"Content-Type: application/json\r\n",
+        ))
+        json_response(wire, {"message": "line\n雪", "next": 7, "accepted": True})
+
+        pipeline = bytearray()
+        # Exceed the fixture's eight-request admission limit to cross batch boundaries.
+        for index in range(3):
+            payload = json.dumps({"message": f"batch-{index}", "count": index}).encode("utf-8")
+            cookie = f"token-{index}=raw%2B+value".encode("ascii")
+            pipeline.extend(request(
+                "POST", "/json", payload, headers=b"Content-Type: application/json\r\n",
+            ))
+            pipeline.extend(request(
+                "POST", "/form", form,
+                headers=b"Content-Type: Application/X-Www-Form-Urlencoded; charset=UTF-8\r\n",
+            ))
+            cookie_headers = (
+                b"Cookie: session=" + cookie + b"; session=ignored; SESSION=wrong; empty=; "
+                b'quoted="a%20+b=c"\r\n'
+                b"Cookie: session=second-header\r\n"
+            )
+            for name in ("session", "empty", "quoted"):
+                pipeline.extend(request("GET", f"/cookie/{name}", headers=cookie_headers))
+            pipeline.extend(request("GET", "/redirect"))
+            pipeline.extend(request("GET", f"/redirect/item-{index}"))
+        pipeline.extend(request("GET", "/value/helpers-done", close=True))
+        wire.send(bytes(pipeline))
+
+        for index in range(3):
+            json_response(wire, {"message": f"batch-{index}", "next": index + 1, "accepted": True})
+            json_response(wire, expected_form)
+            for expected_cookie in (
+                f"token-{index}=raw%2B+value".encode("ascii"), b"", b'"a%20+b=c"'
+            ):
+                headers, body = fixed_response(wire)
+                require(
+                    headers.get(b"content-type") == b"application/octet-stream",
+                    "borrowed cookie response content type mismatch",
+                )
+                require(body == expected_cookie, f"borrowed cookie mismatch: {body!r}")
+            for status, location in (
+                (303, b"/value/static"),
+                (307, f"/value/item-{index}?from=redirect".encode("ascii")),
+            ):
+                headers, body = fixed_response(wire, status)
+                require(body == b"", "redirect unexpectedly has a body")
+                require(headers.get(b"location") == location, "redirect lost Location")
+        headers = expect_response(wire, b"value:helpers-done\n")
+        require(headers.get(b"connection", b"").lower() == b"close", "final response lost close")
         wire.eof()
 
 
@@ -602,6 +701,10 @@ def run(executable: Path, *, synchronous: bool = False) -> None:
                     require(0 < port < 65536, f"invalid bound port: {port}")
                     cases = (
                         ("keepalive and pipelining", lambda: keepalive_pipeline(port)),
+                        (
+                            "JSON, form, borrowed cookies and redirects",
+                            lambda: application_helpers(port),
+                        ),
                         ("fragmented and chunked POST", lambda: fragmented_posts(port)),
                         ("pre-body bearer guard and connection isolation", lambda: authenticated_uploads(port)),
                         ("chunked streaming and multipart uploads", lambda: streaming_uploads(port)),
