@@ -35,7 +35,8 @@ pub const OperationId = operation.Id;
 pub const Completion = OperationTable.Completion;
 pub const Options = struct {
     max_sockets: usize = 1024,
-    /// At most 16383; each operation reserves an additional kernel cancel slot.
+    /// Logical capacity; each operation reserves an additional cancellation.
+    /// Physical SQ/CQ depth is capped independently and does not limit sockets.
     max_operations: usize = 4096,
     event_batch: usize = 128,
 };
@@ -154,7 +155,8 @@ const UringLoop = if (is_supported) struct {
     /// is a visible initialization failure; there is no readiness fallback.
     pub fn init(allocator: std.mem.Allocator, options: Options) InitError!Self {
         if (options.max_sockets == 0 or options.max_sockets > std.math.maxInt(u32) - 1 or
-            options.max_operations == 0 or options.max_operations > uring.max_capacity / 2 or
+            options.max_operations == 0 or
+            options.max_operations > (std.math.maxInt(u32) - 1) / 2 or
             options.event_batch == 0 or options.event_batch > std.math.maxInt(i32))
         {
             return error.InvalidOptions;
@@ -170,9 +172,10 @@ const UringLoop = if (is_supported) struct {
         @memset(metadata, .{});
         var operations = try OperationTable.init(allocator, options.max_operations);
         errdefer operations.deinit() catch unreachable;
-        // One target plus one cancellation per live operation, and Ring's own
-        // independent wake reservation: cancellation remains possible at capacity.
-        var ring = try uring.Ring.init(@intCast(options.max_operations * 2));
+        // Reserve logical target + cancel capacity even beyond physical ring
+        // depth. SQ staging flushes as needed; retained CQEs never free logical
+        // capacity until popped, so cancelling every live operation remains safe.
+        var ring = try uring.Ring.initLogical(allocator, @intCast(options.max_operations * 2));
         errdefer ring.deinit();
         if (!ring.supportsTimeout()) return error.TimeoutUnsupported;
         return .{
@@ -739,4 +742,75 @@ test "uring performs no user-space allocations after initialization" {
     try loop.close(pair.client);
     try loop.close(pair.listener);
     try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "uring large logical capacity preserves cancellation and completion slot lifetimes" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    for ([_]usize{ 20_000, 65_000 }) |capacity| {
+        var loop = try Loop.init(std.testing.allocator, .{
+            .max_sockets = 3,
+            .max_operations = capacity,
+            .event_batch = 1024,
+        });
+        defer loop.deinit() catch unreachable;
+        const pair = try connectedPair(&loop);
+        defer loop.close(pair.listener) catch unreachable;
+        defer loop.close(pair.client) catch unreachable;
+        defer loop.close(pair.server) catch unreachable;
+
+        // Real single-shot NOPs exercise the same token/CQE/cancel lifecycle
+        // without requiring tens of thousands of descriptors from the CI host.
+        const ids = try std.testing.allocator.alloc(OperationId, capacity);
+        defer std.testing.allocator.free(ids);
+        for (ids, 0..) |*id, index| {
+            if (index == loop.ring.sq_capacity - 1) {
+                // Force a flush failure before this new target is accepted. The
+                // published old SQEs remain live, but the new logical reservation
+                // must roll back and must never produce an extra completion.
+                const descriptor = loop.ring.fd;
+                loop.ring.fd = std.math.maxInt(i32);
+                const outstanding = loop.ring.outstanding();
+                const available = loop.operations.counts().available;
+                const rejected = loop.submitWrite(pair.client, "rejected", capacity);
+                loop.ring.fd = descriptor;
+                try std.testing.expectError(error.InvalidDescriptor, rejected);
+                try std.testing.expectEqual(outstanding, loop.ring.outstanding());
+                try std.testing.expectEqual(available, loop.operations.counts().available);
+            }
+            id.* = try loop.reserveOperation(.write, pair.client.slot, index);
+            try loop.ring.enqueue(.{ .opcode = abi.op_nop, .user_data = targetToken(id.*) });
+        }
+        try std.testing.expectError(error.CapacityExceeded, loop.submitWrite(pair.client, "x", 0));
+        for (ids) |id| try loop.cancel(id);
+        try std.testing.expectEqual(@as(u32, @intCast(capacity * 2)), loop.ring.outstanding());
+        try std.testing.expectError(error.InvalidHandle, loop.release(ids[0]));
+
+        const seen = try std.testing.allocator.alloc(bool, capacity);
+        defer std.testing.allocator.free(seen);
+        @memset(seen, false);
+        for (0..capacity) |_| {
+            const completion = try waitCompletion(&loop);
+            try std.testing.expect(completion.user_data < capacity);
+            try std.testing.expect(!seen[completion.user_data]);
+            seen[completion.user_data] = true;
+            try std.testing.expectEqual(ids[completion.user_data], completion.id);
+            switch (completion.result) {
+                .write => |count| try std.testing.expectEqual(@as(usize, 0), count),
+                .cancelled => {},
+                else => return error.UnexpectedNopResult,
+            }
+            const meta = loop.metaFor(completion.id).?;
+            try std.testing.expect(meta.target_done and !meta.cancel_pending);
+        }
+        // Delivered completions retain every logical slot until explicit release.
+        try std.testing.expectError(error.CapacityExceeded, loop.submitWrite(pair.client, "x", 0));
+        try std.testing.expectEqual(@as(u32, 0), loop.ring.outstanding());
+        for (ids) |id| try loop.release(id);
+        try std.testing.expectEqual(capacity, loop.operations.counts().available);
+        const replacement = try loop.submitWrite(pair.client, "x", 0);
+        const completion = try waitCompletion(&loop);
+        try std.testing.expectEqual(replacement, completion.id);
+        try std.testing.expectEqual(@as(usize, 1), completion.result.write);
+        try loop.release(replacement);
+    }
 }

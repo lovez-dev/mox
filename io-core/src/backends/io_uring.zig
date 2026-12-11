@@ -9,8 +9,10 @@
 //! Capacity counts queued requests, in-flight requests, AND unpopped user CQEs.
 //! Each accepted request produces exactly one CQE. Multishot, linked requests,
 //! buffer selection, CQE suppression, fixed files, and zero-copy are excluded.
-//! An additional SQ/CQ slot is reserved for a one-shot eventfd poll. Nothing
-//! allocates user-space memory after init; the kernel can allocate for requests.
+//! An additional SQ/CQ slot is reserved for a one-shot eventfd poll. initLogical
+//! decouples logical capacity from physical depth and preallocates CQ retention
+//! for submission backpressure. Nothing allocates user-space memory after init;
+//! the kernel can allocate for requests and NODROP completion overflow.
 //!
 //! Conservative setup uses only CQSIZE (no SQPOLL, IOPOLL, taskrun, or issuer flags).
 //! NODROP and an opcode probe are mandatory; SINGLE_MMAP and EXT_ARG are optional.
@@ -298,6 +300,7 @@ const NativeRing = if (is_supported) struct {
                 return err;
             }
             if (result == 0) {
+                if (try self.retainCompletions()) continue;
                 return error.WouldBlock;
             }
             if (result > pending) {
@@ -353,8 +356,12 @@ const NativeRing = if (is_supported) struct {
         if (!try self.hasCompletion()) {
             return null;
         }
+        const retained = self.retained_count != 0;
         const head = @atomicLoad(u32, self.cq_head, .monotonic);
-        const completion = self.cqes[head & self.cq_mask];
+        const completion = if (retained)
+            self.retained[self.retained_head]
+        else
+            self.cqes[head & self.cq_mask];
         if (completion.flags & abi.cqe_more != 0) {
             return error.Unexpected;
         }
@@ -370,7 +377,12 @@ const NativeRing = if (is_supported) struct {
             }
             self.user_outstanding -= 1;
         }
-        @atomicStore(u32, self.cq_head, head +% 1, .release);
+        if (retained) {
+            self.retained_head = (self.retained_head + 1) % self.retained.len;
+            self.retained_count -= 1;
+        } else {
+            @atomicStore(u32, self.cq_head, head +% 1, .release);
+        }
         return completion;
     }
 
@@ -414,13 +426,53 @@ const NativeRing = if (is_supported) struct {
         }
     }
 
-    fn hasCompletion(self: *const Self) Error!bool {
+    fn hasCompletion(self: *Self) Error!bool {
+        try self.checkOverflow();
+        if (self.retained_count != 0) return true;
+        if (try self.completionCount() != 0) return true;
+        // GETEVENTS moves NODROP overflow into newly freed CQ slots.
+        if (@atomicLoad(u32, self.sq_flags, .acquire) & (1 << 1) != 0) {
+            const result = s.uringEnter(self.fd, 0, 0, abi.enter_getevents, null);
+            if (s.errno(result) != 0) return syscallError(s.errno(result));
+            try self.checkOverflow();
+        }
+        return try self.completionCount() != 0;
+    }
+
+    fn completionCount(self: *Self) Error!u32 {
         const head = @atomicLoad(u32, self.cq_head, .monotonic);
         const count = @atomicLoad(u32, self.cq_tail, .acquire) -% head;
-        if (count > self.cq_capacity) {
-            return error.Unexpected;
+        if (count > self.cq_capacity) return error.Unexpected;
+        return count;
+    }
+
+    fn checkOverflow(self: *Self) Error!void {
+        // NODROP normally queues overflow internally. Allocation failure can
+        // still lose a CQE; expose a fatal error rather than release its buffers.
+        if (@atomicLoad(u32, self.cq_overflow, .acquire) != 0)
+            return error.CompletionLost;
+    }
+
+    fn retainCompletions(self: *Self) Error!bool {
+        try self.checkOverflow();
+        if (self.retained.len == 0) return false;
+        var count = try self.completionCount();
+        if (count == 0 and @atomicLoad(u32, self.sq_flags, .acquire) & (1 << 1) != 0) {
+            const result = s.uringEnter(self.fd, 0, 0, abi.enter_getevents, null);
+            if (s.errno(result) != 0) return syscallError(s.errno(result));
+            try self.checkOverflow();
+            count = try self.completionCount();
         }
-        return count != 0;
+        if (count == 0) return false;
+        if (count > self.retained.len - self.retained_count) return error.Unexpected;
+        const head = @atomicLoad(u32, self.cq_head, .monotonic);
+        for (0..count) |offset| {
+            const index = (self.retained_head + self.retained_count) % self.retained.len;
+            self.retained[index] = self.cqes[(head +% @as(u32, @intCast(offset))) & self.cq_mask];
+            self.retained_count += 1;
+        }
+        @atomicStore(u32, self.cq_head, head +% count, .release);
+        return true;
     }
 
     fn queue(self: *Self, entry: Sqe) Error!void {
@@ -583,6 +635,7 @@ test "unsupported targets expose the complete ring surface" {
         return error.SkipZigTest;
     }
     try std.testing.expectError(error.Unsupported, Ring.init(1));
+    try std.testing.expectError(error.Unsupported, Ring.initLogical(std.testing.allocator, 65_000));
     var ring: Ring = .{};
     defer ring.deinit();
 
@@ -706,4 +759,53 @@ test "capability errors remain distinct from descriptor and memory resource limi
     try std.testing.expectEqual(error.BackendUnavailable, setupError(38));
     try std.testing.expectEqual(error.ResourceLimit, setupError(24));
     try std.testing.expectEqual(error.SystemResources, setupError(12));
+}
+
+test "Linux logical capacity exceeds SQ and CQ depth without losing retained completions" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    const capacity = 65_000;
+    var ring = try Ring.initLogical(std.testing.allocator, capacity);
+    defer ring.deinit();
+    try std.testing.expectEqual(@as(u32, capacity), ring.capacity());
+    try std.testing.expect(ring.sq_capacity < capacity);
+    try std.testing.expect(ring.cq_capacity < capacity);
+
+    for (0..capacity) |index| {
+        try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = index });
+    }
+    try std.testing.expectError(error.QueueFull, ring.enqueue(.{ .opcode = abi.op_nop }));
+    try ring.flush();
+    try std.testing.expectEqual(@as(u32, capacity), ring.outstanding());
+    try std.testing.expect(try ring.wait(1_000_000_000));
+    try std.testing.expect(try ring.retainCompletions());
+    try std.testing.expectEqual(@as(u32, capacity), ring.outstanding());
+    try std.testing.expect(ring.retained_count != 0);
+
+    const seen = try std.testing.allocator.alloc(bool, capacity);
+    defer std.testing.allocator.free(seen);
+    @memset(seen, false);
+    for (0..capacity) |_| {
+        try std.testing.expect(try ring.wait(1_000_000_000));
+        const completion = (try ring.pop()).?;
+        try std.testing.expect(completion.user_data < capacity);
+        try std.testing.expect(!seen[completion.user_data]);
+        seen[completion.user_data] = true;
+        try std.testing.expectEqual(@as(i32, 0), completion.result);
+    }
+    try std.testing.expectEqual(@as(u32, 0), ring.outstanding());
+    try std.testing.expectEqual(@as(?Cqe, null), try ring.pop());
+    try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = capacity });
+    try std.testing.expect(try ring.wait(1_000_000_000));
+    try std.testing.expectEqual(@as(u64, capacity), (try ring.pop()).?.user_data);
+}
+
+test "Linux logical capacity validates bounds and unwinds allocation failure" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    try std.testing.expectError(error.InvalidCapacity, Ring.initLogical(std.testing.allocator, 0));
+    try std.testing.expectError(
+        error.InvalidCapacity,
+        Ring.initLogical(std.testing.allocator, std.math.maxInt(u32)),
+    );
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, Ring.initLogical(failing.allocator(), 65_000));
 }
