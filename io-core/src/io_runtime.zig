@@ -231,6 +231,21 @@ pub const IoRuntime = struct {
     /// reported as failure(TimedOut), after native retirement. A racing success or
     /// other terminal failure wins and is preserved. Deadlines are not hard realtime.
     pub fn runOnce(self: *Self, timeout_ns: ?u64) Error!void {
+        try self.runOnceWithDeadline(timeout_ns, null);
+    }
+
+    /// Drives the runtime with an absolute upper bound on the native wait.
+    /// The deadline uses this runtime's monotonic clock epoch. Ready tasks run
+    /// before the fresh clock snapshot used for both deadline calculations.
+    pub fn runOnceUntil(self: *Self, deadline_ns: u64, max_wait_ns: u64) Error!void {
+        try self.runOnceWithDeadline(max_wait_ns, deadline_ns);
+    }
+
+    fn runOnceWithDeadline(
+        self: *Self,
+        timeout_ns: ?u64,
+        wait_deadline_ns: ?u64,
+    ) Error!void {
         if (self.lifecycle == .deinitialized) return error.Closed;
         if (self.driving) return error.Reentrant;
         self.driving = true;
@@ -240,14 +255,19 @@ pub const IoRuntime = struct {
             error.Closed => 0,
             error.Reentrant => return error.Reentrant,
         };
-        // Native polling without deadlines needs no time snapshot. Task callbacks
-        // have already returned, so any newly admitted deadline gets fresh time.
-        const before = if (self.deadlines.nextDeadline() != null)
+        // Task callbacks have returned before this snapshot, so newly admitted
+        // operation deadlines and the caller's absolute wait bound use fresh time.
+        const before = if (self.deadlines.nextDeadline() != null or wait_deadline_ns != null)
             try self.now()
         else
             self.last_now_ns;
         try self.expireDeadlines(before);
+
         var wait = timeout_ns;
+        if (wait_deadline_ns) |deadline| {
+            const remaining = deadline -| before;
+            wait = if (wait) |duration| @min(duration, remaining) else remaining;
+        }
         if (tasks_run != 0 or self.ready.pendingCount() != 0 or self.lifecycle == .stopped) {
             wait = 0;
         }
@@ -256,6 +276,7 @@ pub const IoRuntime = struct {
             wait = if (wait) |duration| @min(duration, remaining) else remaining;
         }
         _ = try self.loop.runOnce(wait);
+
         // Polling may have blocked. Never reuse the pre-poll time for a deadline;
         // cancellation retries alone do not depend on a new clock reading.
         const after = if (self.deadlines.nextDeadline() != null)
@@ -409,9 +430,11 @@ pub const IoRuntime = struct {
 const TestClock = struct {
     value: u64 = 0,
     unavailable: bool = false,
+    calls: usize = 0,
 
     fn read(context: ?*anyopaque) clock_module.Error!u64 {
         const self: *TestClock = @ptrCast(@alignCast(context.?));
+        self.calls += 1;
         if (self.unavailable) return error.ClockUnavailable;
         return self.value;
     }
@@ -669,6 +692,32 @@ test "runtime untimed polling and ready tasks do not require an available clock"
     try owner.runtime.runOnce(0);
     try std.testing.expectEqual(@as(?native.Completion, null), try owner.runtime.takeCompleted());
     try std.testing.expectError(error.ClockUnavailable, owner.runtime.now());
+}
+
+test "absolute wait deadline shares the runtime operation-deadline clock snapshot" {
+    if (!native.is_supported) return error.SkipZigTest;
+    var clock: TestClock = .{};
+    var owner = try TestOwner.init(clock.clock());
+    defer owner.deinit();
+    const listener = try owner.listen();
+    _ = try owner.runtime.submitAccept(listener, .{ .deadline_ns = 100 });
+    clock.calls = 0;
+
+    try owner.runtime.runOnceUntil(0, 20_000_000);
+
+    try std.testing.expectEqual(@as(usize, 2), clock.calls);
+}
+
+test "absolute wait deadline reads the clock once without operation timers" {
+    if (!native.is_supported) return error.SkipZigTest;
+    var clock: TestClock = .{};
+    var owner = try TestOwner.init(clock.clock());
+    defer owner.deinit();
+    clock.calls = 0;
+
+    try owner.runtime.runOnceUntil(0, 20_000_000);
+
+    try std.testing.expectEqual(@as(usize, 1), clock.calls);
 }
 
 test "runtime deadlines admitted by tasks use fresh time after the callback" {

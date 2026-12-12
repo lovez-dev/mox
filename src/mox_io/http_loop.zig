@@ -374,12 +374,12 @@ pub const Loop = struct {
         try self.collectNative();
         var count = self.deliver(output);
         if (count != 0 or output.len == 0) return count;
-        const timeout: u64 = switch (wait) {
-            .none => 0,
-            .forever => 20_000_000,
-            .until => |until| @min(until -| self.now(), 20_000_000),
+        const drive = switch (wait) {
+            .none => self.runtime.runOnce(0),
+            .forever => self.runtime.runOnce(20_000_000),
+            .until => |deadline| self.runtime.runOnceUntil(deadline, 20_000_000),
         };
-        self.runtime.runOnce(timeout) catch |err| return self.fail(err);
+        drive catch |err| return self.fail(err);
         self.expireWorkers();
         self.collectWorkers();
         try self.collectNative();
