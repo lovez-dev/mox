@@ -881,7 +881,7 @@ const Server = struct {
             // the visible prefix unchanged, including when serialization partially writes.
             errdefer c.transport.output.items.len = output_start;
             var header_len: usize = 0;
-            var tail_capacity = @min(remaining, @as(usize, 256));
+            var tail_capacity: usize = @min(remaining, @as(usize, 256));
             while (true) {
                 try c.transport.output.ensureTotalCapacity(
                     c.allocator(),
