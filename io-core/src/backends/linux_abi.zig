@@ -1,7 +1,7 @@
 //! Project-owned Linux raw syscall boundary for x86_64 and aarch64.
 //!
 //! All syscall numbers, register conventions, layouts, and errno translation live here.
-//! Socket/ring calls use raw syscalls; monotonic time uses the stdlib vDSO entry.
+//! Socket/ring calls use raw syscalls; monotonic time uses the libc or stdlib vDSO entry.
 //! Socket and poller helpers translate failures into their respective error sets.
 //! Socket calls make one attempt; poller retry/deadline policy remains with its owner.
 //! Buffers and descriptors are borrowed until return; successful creation transfers
@@ -781,13 +781,25 @@ pub fn writeFd(fd: i32, bytes: []const u8) PollError!usize {
 
 /// Returns a monotonic timestamp; clock errors are distinct from I/O errors.
 pub fn monotonicNs() error{ Interrupted, ClockUnavailable }!u128 {
-    // The standard Linux entry uses the kernel vDSO when available and falls
-    // back to clock_gettime on kernels without it. Both use CLOCK_MONOTONIC;
-    // every read remains fresh and deadlines retain their nanosecond epoch.
+    // Use libc's vDSO resolver with a libc entry point. Zig 0.17.1's Linux
+    // resolver reads auxv initialized only by its own non-libc startup path.
+    // Both providers retain CLOCK_MONOTONIC and their syscall fallback.
     var time: std.os.linux.timespec = undefined;
-    const raw = std.os.linux.clock_gettime(.MONOTONIC, &time);
-    if (raw != 0) {
-        return if (errno(@bitCast(raw)) == errno_codes.intr) error.Interrupted else error.ClockUnavailable;
+    if (builtin.link_libc) {
+        if (std.c.clock_gettime(.MONOTONIC, &time) != 0) {
+            return if (std.c.errno(@as(c_int, -1)) == .INTR)
+                error.Interrupted
+            else
+                error.ClockUnavailable;
+        }
+    } else {
+        const raw = std.os.linux.clock_gettime(.MONOTONIC, &time);
+        if (raw != 0) {
+            return if (errno(@bitCast(raw)) == errno_codes.intr)
+                error.Interrupted
+            else
+                error.ClockUnavailable;
+        }
     }
     if (time.sec < 0 or time.nsec < 0 or time.nsec >= std.time.ns_per_s) {
         return error.ClockUnavailable;
