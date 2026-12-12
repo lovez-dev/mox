@@ -334,6 +334,18 @@ pub const ChunkedStreamDecoder = struct {
     total: usize = 0,
     metadata: usize = 0,
 
+    /// Begin a new body after the previous consumer has retired. Only the parser
+    /// state is reset: every line read is bounded by line_len and overwritten
+    /// before becoming visible, so clearing the 8 KiB scratch buffer is unnecessary.
+    pub fn reset(self: *ChunkedStreamDecoder) void {
+        self.phase = .size;
+        self.line_len = 0;
+        self.line_cr = false;
+        self.remaining = 0;
+        self.total = 0;
+        self.metadata = 0;
+    }
+
     fn account(self: *ChunkedStreamDecoder) Error!void {
         if (self.metadata == max_chunk_metadata) return error.MalformedChunkedBody;
         self.metadata += 1;
@@ -1211,6 +1223,24 @@ fn checkFuzzInput(_: void, bytes: []const u8) !void {
 fn fuzzHttp(_: void, smith: *std.testing.Smith) !void {
     var buffer: [4096]u8 = undefined;
     try checkFuzzInput({}, buffer[0..smith.slice(&buffer)]);
+}
+
+test "streaming decoder reset discards partial metadata and previous body limits" {
+    var decoder: ChunkedStreamDecoder = .{};
+    _ = try decoder.next("abcdef;old=metadata\r", std.math.maxInt(usize));
+    decoder.reset();
+    const payload = try decoder.next("1\r\nz", 1);
+    try std.testing.expectEqualStrings("z", payload.data);
+    const end = try decoder.next("\r\n0\r\n\r\nGET /next", 1);
+    try std.testing.expect(end.done);
+    try std.testing.expectEqual(@as(usize, 7), end.consumed);
+
+    decoder.reset();
+    try std.testing.expect((try decoder.next("0\r\n\r\n", 0)).done);
+    decoder.reset();
+    try std.testing.expectError(error.BodyTooLarge, decoder.next("2\r\n", 1));
+    decoder.reset();
+    try std.testing.expect((try decoder.next("0\r\n\r\n", 0)).done);
 }
 
 test "streaming chunks accept every fragment boundary and preserve pipelined bytes" {

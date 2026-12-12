@@ -91,7 +91,7 @@ pub const RequestState = struct {
         memory.resetRequestArena(&self.arena, budget, retain);
         self.request = null;
         self.entry = null;
-        self.params = .{};
+        self.params.len = 0;
         self.body_state = null;
         self.body_initialized = false;
         self.body_stream_complete = false;
@@ -99,7 +99,7 @@ pub const RequestState = struct {
         self.consumed = 0;
         self.response = .{};
         self.chunk_decoder = .{};
-        self.chunk_stream_decoder = .{};
+        self.chunk_stream_decoder.reset();
     }
 };
 
