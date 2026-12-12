@@ -106,7 +106,7 @@ pub fn capabilities(kind: BackendKind) Capabilities {
         },
         .cancellation = if (kind == .uring) .best_effort else .unsupported,
         .batch_submission = kind == .uring,
-        .batch_completion = kind == .uring,
+        .batch_completion = kind != .unsupported,
     };
 }
 
@@ -250,11 +250,11 @@ test "platform mismatch takes precedence over implementation availability" {
 
 test "capabilities report compiled pollers without overstating integration" {
     try std.testing.expectEqualDeep(
-        Capabilities{ .implemented = epoll.is_supported, .model = .readiness },
+        Capabilities{ .implemented = epoll.is_supported, .model = .readiness, .batch_completion = true },
         capabilities(.epoll),
     );
     try std.testing.expectEqualDeep(
-        Capabilities{ .implemented = kqueue.is_supported, .model = .readiness },
+        Capabilities{ .implemented = kqueue.is_supported, .model = .readiness, .batch_completion = true },
         capabilities(.kqueue),
     );
     try std.testing.expectEqualDeep(
@@ -268,7 +268,7 @@ test "capabilities report compiled pollers without overstating integration" {
         capabilities(.uring),
     );
     try std.testing.expectEqualDeep(
-        Capabilities{ .implemented = iocp.supported, .model = .completion },
+        Capabilities{ .implemented = iocp.supported, .model = .completion, .batch_completion = true },
         capabilities(.iocp),
     );
     try std.testing.expectEqualDeep(Capabilities{}, capabilities(.unsupported));

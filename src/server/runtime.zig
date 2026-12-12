@@ -210,6 +210,9 @@ const Server = struct {
             if (c.transport.closing or c.transport.receiving) return;
             // A read-side EOF must not truncate responses to complete buffered requests.
             if (c.transport.read_eof) {
+                // SSE is write-only after its request: a read half-close does not end
+                // timer-driven events or the final chunk. A WebSocket still needs reads.
+                if (c.mode == .sse) return;
                 if (c.batch.len == 0 and !c.transport.sending) c.close();
                 return;
             }
@@ -1287,6 +1290,10 @@ const Server = struct {
             handle: websocket_types.WsConn,
         ) !FrameAction {
             ws.validateClose(frame.payload) catch |err| {
+                // Unmasking mutates the input in place. Retire this invalid frame before
+                // a send completion re-enters the parser; only a new valid Close may
+                // acknowledge our protocol-error close and notify the application.
+                c.removeInput(frame.consumed);
                 c.endWs(if (err == error.InvalidUtf8) 1007 else 1002);
                 return .stop;
             };
@@ -1547,6 +1554,9 @@ const Server = struct {
                 .recv => {
                     if (result.bytes == 0 or result.status == .eof) {
                         c.transport.read_eof = true;
+                        // Receiving EOF only closes the peer's send direction; SSE owns
+                        // its remaining output until the producer ends or a write fails.
+                        if (c.mode == .sse) return;
                     }
                     if (result.bytes == 0) {
                         // A peer may half-close as soon as its last request is written.
@@ -1750,6 +1760,8 @@ const Server = struct {
             return;
         }
         _ = try self.loop.accept(self.listener.?, .{});
+        // The backoff only gates resubmission. A new failed completion will arm it again.
+        self.retry_accept = 0;
         self.accepting = true;
         self.listener_pending += 1;
     }
@@ -2018,6 +2030,123 @@ fn finalProxyStatus(bytes: []const u8) u16 {
             return status;
         }
         offset = (std.mem.indexOfPos(u8, bytes, offset, "\r\n\r\n") orelse unreachable) + 4;
+    }
+}
+
+test "accept recovery clears backoff only after a retry is submitted" {
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+    });
+    defer server.deinit();
+
+    const future = server.loop.now() + 5_000_000_000;
+    server.retry_accept = future;
+    try server.accept();
+    try std.testing.expectEqual(future, server.retry_accept);
+    try std.testing.expect(!server.accepting);
+    try std.testing.expect(server.needsPeriodicPoll(false));
+
+    server.retry_accept = 1;
+    try server.accept();
+    try std.testing.expect(server.accepting);
+    try std.testing.expectEqual(@as(usize, 1), server.listener_pending);
+    try std.testing.expectEqual(@as(u64, 0), server.retry_accept);
+    try std.testing.expect(!server.needsPeriodicPoll(false));
+}
+
+test "invalid websocket close is consumed once and awaits a fresh acknowledgement" {
+    const Probe = struct {
+        var closes: usize = 0;
+
+        fn handle(_: websocket_types.WsConn, message: websocket_types.WsMessage) void {
+            if (message.opcode == .close) closes += 1;
+        }
+    };
+    Probe.closes = 0;
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+    });
+    defer server.deinit();
+    var connection: Server.Connection = .{
+        .server = &server,
+        .transport = .{ .handle = null, .sending = true, .receiving = true },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(server.budget.allocator()) },
+        .mode = .websocket,
+        .websocket = .{ .handler = Probe.handle },
+    };
+    defer connection.request_state.deinit(&server.budget);
+    defer connection.transport.input.deinit(connection.allocator());
+    defer connection.transport.output.deinit(connection.allocator());
+
+    try connection.transport.input.appendSlice(
+        connection.allocator(),
+        &.{ 0x88, 0x82, 0x01, 0x01, 0, 0, 0x03, 0xe8 },
+    );
+    try connection.processWs();
+    const deadline = connection.websocket.deadline;
+    try std.testing.expect(deadline > server.loop.now());
+    try std.testing.expect(connection.websocket.closing);
+    try std.testing.expectEqual(@as(usize, 0), connection.input().len);
+    try std.testing.expectEqualSlices(u8, &.{ 0x88, 2, 0x03, 0xea }, connection.transport.output.items);
+
+    try connection.processWs();
+    try std.testing.expectEqual(@as(usize, 0), Probe.closes);
+    try std.testing.expectEqual(deadline, connection.websocket.deadline);
+    try std.testing.expect(!connection.transport.closing);
+
+    try connection.transport.input.appendSlice(
+        connection.allocator(),
+        &.{ 0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8 },
+    );
+    try connection.processWs();
+    try std.testing.expectEqual(@as(usize, 1), Probe.closes);
+    try std.testing.expectEqual(@as(u64, 0), connection.websocket.deadline);
+    try std.testing.expectEqual(@as(usize, 0), connection.input().len);
+}
+
+test "SSE read EOF preserves writes while websocket EOF still closes" {
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+    });
+    defer server.deinit();
+    for ([_]state.Mode{ .sse, .websocket }) |mode| {
+        var connection: Server.Connection = .{
+            .server = &server,
+            .transport = .{ .handle = null, .receiving = true },
+            .request_state = .{ .arena = std.heap.ArenaAllocator.init(server.budget.allocator()) },
+            .mode = mode,
+        };
+        defer connection.request_state.deinit(&server.budget);
+        try connection.completeClient(.{
+            .id = null,
+            .handle = t.invalid_handle,
+            .kind = .recv,
+            .status = .eof,
+        });
+        try std.testing.expect(connection.transport.read_eof);
+        try std.testing.expect(!connection.transport.receiving);
+        try std.testing.expectEqual(mode == .websocket, connection.transport.closing);
+        if (mode == .sse) {
+            // afterSend calls receive before the producer: this must remain a no-op.
+            try connection.receive();
+            try std.testing.expect(!connection.transport.closing);
+            try std.testing.expect(!connection.transport.receiving);
+        }
     }
 }
 

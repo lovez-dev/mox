@@ -65,6 +65,10 @@ pub fn cors(comptime opts: CorsOptions) Middleware {
                     );
                     // Until the response is returned, post-handler failures own stream cleanup.
                     errdefer @import("headers.zig").closeFailedStream(resp);
+                    // A cached denial or same-origin response must vary as well.
+                    if (!wildcard and opts.allow_origins.len > 0 and origin_value.len == 0) {
+                        resp.headers = try varyOrigin(ctx.gpa, resp.headers);
+                    }
                     if (origin_value.len == 0) {
                         return resp;
                     }
@@ -75,7 +79,7 @@ pub fn cors(comptime opts: CorsOptions) Middleware {
                         .value = origin_value,
                     };
                     count += 1;
-                    if (!wildcard or opts.allow_credentials) {
+                    if (!wildcard and needsVaryOrigin(resp.headers)) {
                         headers[count] = .{ .name = "vary", .value = "Origin" };
                         count += 1;
                     }
@@ -109,6 +113,27 @@ pub fn cors(comptime opts: CorsOptions) Middleware {
     }.wrap;
 }
 
+/// Multiple Vary fields are equivalent to one comma-separated field. Keep existing
+/// values intact and append only when neither Origin nor the wildcard is present.
+fn varyOrigin(gpa: std.mem.Allocator, headers: []const Header) ![]const Header {
+    if (!needsVaryOrigin(headers)) return headers;
+    return appendHeaders(gpa, headers, &.{.{ .name = "vary", .value = "Origin" }});
+}
+
+fn needsVaryOrigin(headers: []const Header) bool {
+    for (headers) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, "vary")) continue;
+        var tokens = std.mem.splitScalar(u8, header.value, ',');
+        while (tokens.next()) |token| {
+            const name = std.mem.trim(u8, token, " \t");
+            if (std.ascii.eqlIgnoreCase(name, "origin") or std.mem.eql(u8, name, "*")) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 fn validOptions(options: CorsOptions) bool {
     if (options.allow_credentials and options.allow_origins.len == 0) {
         return false;
@@ -121,6 +146,128 @@ fn validOptions(options: CorsOptions) bool {
         }
     }
     return true;
+}
+
+test "restricted cors closes streams once when denial vary allocation fails" {
+    const Stream = @import("../response.zig").Stream;
+    const Fixture = struct {
+        ctx: Context = undefined,
+        headers: []const Header,
+        closes: usize = 0,
+        reason: ?Stream.End = null,
+
+        fn handle(ctx: *Context) !Response {
+            const self: *@This() = @alignCast(@fieldParentPtr("ctx", ctx));
+            return .{
+                .headers = self.headers,
+                .stream = .{ .state = self, .next = next, .close = close },
+            };
+        }
+
+        fn next(_: *anyopaque, writer: *@import("../response.zig").StreamWriter) !void {
+            writer.finish();
+        }
+
+        fn close(raw: *anyopaque, reason: Stream.End) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.closes += 1;
+            self.reason = reason;
+        }
+    };
+    const app = cors(.{ .allow_origins = &.{"https://example.com"} })(Fixture.handle);
+    for ([_][]const u8{
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://denied.example\r\n\r\n",
+    }) |head| {
+        for ([_][]const Header{
+            &.{},
+            &.{.{ .name = "Vary", .value = "Accept-Encoding" }},
+            &.{.{ .name = "VARY", .value = "Accept-Encoding, oRiGiN" }},
+            &.{.{ .name = "Vary", .value = "*" }},
+        }, 0..) |headers, header_case| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = 0 });
+            const request = @import("../http.zig").parse(head).request;
+            var params: context.Params = .{};
+            var fixture: Fixture = .{ .headers = headers };
+            fixture.ctx = .{ .gpa = failing.allocator(), .request = &request, .params = &params };
+            if (header_case < 2) {
+                try std.testing.expectError(error.OutOfMemory, app(&fixture.ctx));
+                try std.testing.expectEqual(@as(usize, 1), fixture.closes);
+                try std.testing.expectEqual(Stream.End.failed, fixture.reason.?);
+                fixture.closes = 0;
+                fixture.reason = null;
+                fixture.ctx.gpa = arena.allocator();
+            }
+            const response = try app(&fixture.ctx);
+            try std.testing.expectEqual(@as(usize, 0), fixture.closes);
+            if (header_case < 2) {
+                try std.testing.expectEqual(headers.len + 1, response.headers.len);
+                try std.testing.expectEqualStrings("Origin", response.headers[headers.len].value);
+            } else {
+                try std.testing.expectEqual(headers.ptr, response.headers.ptr);
+                try std.testing.expect(!failing.has_induced_failure);
+            }
+            for (headers, 0..) |header, i| {
+                try std.testing.expectEqualStrings(header.name, response.headers[i].name);
+                try std.testing.expectEqualStrings(header.value, response.headers[i].value);
+            }
+            response.stream.?.close.?(response.stream.?.state, .complete);
+            try std.testing.expectEqual(@as(usize, 1), fixture.closes);
+            try std.testing.expectEqual(Stream.End.complete, fixture.reason.?);
+        }
+    }
+}
+
+test "restricted cors varies allowed missing and denied origins including preflight" {
+    const app = cors(.{ .allow_origins = &.{"https://example.com"} })(ok);
+    const http = @import("../http.zig");
+    for ([_]std.http.Method{ .GET, .OPTIONS }) |method| {
+        for ([_][]const u8{
+            "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://denied.example\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n",
+        }, 0..) |head, index| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var request = http.parse(head).request;
+            request.method = method;
+            var params: context.Params = .{};
+            var ctx: Context = .{ .gpa = arena.allocator(), .request = &request, .params = &params };
+            const response = try app(&ctx);
+            var varies = false;
+            var authorizes = false;
+            for (response.headers) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "vary")) {
+                    try std.testing.expectEqualStrings("Origin", header.value);
+                    varies = true;
+                }
+                if (std.ascii.eqlIgnoreCase(header.name, "access-control-allow-origin")) {
+                    authorizes = true;
+                }
+            }
+            try std.testing.expect(varies);
+            try std.testing.expectEqual(index == 2, authorizes);
+        }
+    }
+}
+
+test "cors preserves and deduplicates case-insensitive vary tokens and wildcard" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const existing = [_]Header{
+        .{ .name = "x-handler", .value = "kept" },
+        .{ .name = "VaRy", .value = "Accept-Encoding, oRiGiN" },
+    };
+    try std.testing.expectEqual(@as(usize, 2), (try varyOrigin(arena.allocator(), &existing)).len);
+    const wildcard = [_]Header{.{ .name = "VARY", .value = "*" }};
+    try std.testing.expectEqual(@as(usize, 1), (try varyOrigin(arena.allocator(), &wildcard)).len);
+    const different = [_]Header{.{ .name = "Vary", .value = "Accept-Encoding, X-Origin" }};
+    const merged = try varyOrigin(arena.allocator(), &different);
+    try std.testing.expectEqual(@as(usize, 2), merged.len);
+    try std.testing.expectEqualStrings("Accept-Encoding, X-Origin", merged[0].value);
+    try std.testing.expectEqualStrings("Origin", merged[1].value);
 }
 
 test "cors rejects wildcard credentials and ambiguous origin policies" {
@@ -150,7 +297,7 @@ test "cors defaults do not authorize an untrusted origin" {
         .allow_origins = &.{"https://example.com"},
         .allow_credentials = true,
     })(ok);
-    try std.testing.expectEqual(@as(usize, 0), (try restricted(&ctx)).headers.len);
+    try std.testing.expectEqual(@as(usize, 1), (try restricted(&ctx)).headers.len);
 }
 
 test "cors OPTIONS returns 204 with CORS headers" {
@@ -234,7 +381,7 @@ test "cors reflects allowed origins and preserves handler headers" {
         .target = "/",
         .path = "/",
         .version = "HTTP/1.1",
-        .head = "GET / HTTP/1.1\r\nOrigin: https://example.com\r\n\r\n",
+        .head = "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n",
         .body = "",
         .keep_alive = true,
     };

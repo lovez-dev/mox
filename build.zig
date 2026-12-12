@@ -100,6 +100,24 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&runTests(b, file_tests).step);
+
+    // Exercise the host generator and its target-side consumer in the normal build graph.
+    const embedded_assets = io_embed.addModule(b, ioEmbedTool(b), .{
+        .directory = b.path("examples/io/embed/assets"),
+    });
+    const embed_consumer = b.createModule(.{
+        .root_source_file = b.path("tests/embed.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    embed_consumer.addImport("mox_io", io);
+    embed_consumer.addImport("assets", embedded_assets);
+    const embed_tests = b.addTest(.{ .name = "embed-consumer-tests", .root_module = embed_consumer });
+    check.dependOn(&embed_tests.step);
+    compile_tests.dependOn(&embed_tests.step);
+    const run_embed_tests = runTests(b, embed_tests);
+    test_step.dependOn(&run_embed_tests.step);
+    b.step("test-embed", "Generate and verify embedded assets").dependOn(&run_embed_tests.step);
     compile_tests.dependOn(&board_tests.step);
     const smoke = b.addExecutable(.{
         .name = "mox-http-smoke",

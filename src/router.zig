@@ -171,6 +171,8 @@ pub const Router = struct {
 
     /// Allocate the route tree with `gpa`; release it with `deinit`. Route strings
     /// are borrowed, but the `route_defs` slice itself may be released after return.
+    /// Definitions exceeding 32 nonempty segments fail with TooManySegments.
+    /// Longer request paths can match only a wildcard consuming the full remainder.
     pub fn init(gpa: std.mem.Allocator, route_defs: []const Route) !Router {
         const root = try gpa.create(Node);
         root.* = .{};
@@ -247,17 +249,13 @@ pub const Router = struct {
         return search(self.root, splitPath(target, &buffer), target, method, params);
     }
 
-    /// Collect methods registered for a path. GET also permits HEAD.
+    /// Union methods available through literal, parameter, and wildcard backtracking.
+    /// Deduplicate in matching precedence and registration order; GET adds HEAD.
+    /// Write at most out.len methods and return the number written.
     pub fn allowedMethods(self: *const Router, target: []const u8, out: []std.http.Method) usize {
         var buffer: [max_segments][]const u8 = undefined;
-        const node = searchPath(self.root, splitPath(target, &buffer), target) orelse return 0;
         var count: usize = 0;
-        for (node.entries.items) |entry| {
-            appendMethod(out, &count, entry.method);
-            if (entry.method == .GET) {
-                appendMethod(out, &count, .HEAD);
-            }
-        }
+        collectMethods(self.root, splitPath(target, &buffer), target, 0, out, &count);
         return count;
     }
 };
@@ -274,50 +272,71 @@ fn appendMethod(out: []std.http.Method, count: *usize, method: std.http.Method) 
     }
 }
 
-fn searchPath(node: *Node, segments: []const []const u8, target: []const u8) ?*Node {
-    if (segments.len == 0) {
-        return if (node.entries.items.len > 0) node else null;
+fn collectMethods(
+    node: *Node,
+    path: PathSegments,
+    target: []const u8,
+    captures: usize,
+    out: []std.http.Method,
+    count: *usize,
+) void {
+    if (path.items.len == 0) {
+        if (!path.overflow) collectNodeMethods(node, out, count);
+        return;
     }
-    const segment = segments[0];
+    const segment = path.items[0];
     for (node.literalChildren()) |child| {
         if (std.mem.eql(u8, child.segment, segment)) {
-            if (searchPath(child, segments[1..], target)) |found| {
-                return found;
-            }
+            collectMethods(child, path.next(), target, captures, out, count);
         }
     }
     for (node.parameterChildren()) |child| {
-        if (searchPath(child, segments[1..], target)) |found| {
-            return found;
+        if (captures < Params.max) {
+            collectMethods(child, path.next(), target, captures + 1, out, count);
         }
     }
     for (node.wildcardChildren()) |child| {
         const offset = @intFromPtr(segment.ptr) - @intFromPtr(target.ptr);
-        if (offset != 0 and child.entries.items.len > 0) {
-            return child;
-        }
+        if (offset != 0 and captures < Params.max) collectNodeMethods(child, out, count);
     }
-    return null;
 }
 
-fn splitPath(path: []const u8, buffer: *[max_segments][]const u8) []const []const u8 {
+fn collectNodeMethods(node: *Node, out: []std.http.Method, count: *usize) void {
+    for (node.entries.items) |entry| {
+        appendMethod(out, count, entry.method);
+        if (entry.method == .GET) appendMethod(out, count, .HEAD);
+    }
+}
+
+const PathSegments = struct {
+    items: []const []const u8,
+    overflow: bool = false,
+
+    fn next(self: PathSegments) PathSegments {
+        return .{ .items = self.items[1..], .overflow = self.overflow };
+    }
+};
+
+fn splitPath(path: []const u8, buffer: *[max_segments][]const u8) PathSegments {
     var n: usize = 0;
     var it = std.mem.tokenizeScalar(u8, path, '/');
     while (it.next()) |segment| {
         if (n == buffer.len) {
-            break;
+            return .{ .items = buffer[0..n], .overflow = true };
         }
         buffer[n] = segment;
         n += 1;
     }
-    return buffer[0..n];
+    return .{ .items = buffer[0..n] };
 }
 
 fn insert(gpa: std.mem.Allocator, root: *Node, route: Route) !void {
     var buffer: [max_segments][]const u8 = undefined;
     var node = root;
 
-    for (splitPath(route.path, &buffer)) |segment| {
+    const path = splitPath(route.path, &buffer);
+    if (path.overflow) return error.TooManySegments;
+    for (path.items) |segment| {
         // A wildcard consumes the remainder and must be the final segment.
         if (segment.len > 1 and segment[0] == '*') {
             node = try node.addChild(gpa, .{ .wildcard_name = segment[1..] });
@@ -364,20 +383,20 @@ fn insert(gpa: std.mem.Allocator, root: *Node, route: Route) !void {
 
 fn search(
     node: *Node,
-    segments: []const []const u8,
+    path: PathSegments,
     target: []const u8,
     method: std.http.Method,
     params: *Params,
 ) ?*const Entry {
-    if (segments.len == 0) {
-        return entryAt(node, method);
+    if (path.items.len == 0) {
+        return if (path.overflow) null else entryAt(node, method);
     }
 
-    const segment = segments[0];
+    const segment = path.items[0];
 
     for (node.literalChildren()) |child| {
         if (std.mem.eql(u8, child.segment, segment)) {
-            if (search(child, segments[1..], target, method, params)) |handler| {
+            if (search(child, path.next(), target, method, params)) |handler| {
                 return handler;
             }
         }
@@ -386,7 +405,7 @@ fn search(
     for (node.parameterChildren()) |child| {
         const saved = params.len;
         if (params.push(child.param_name.?, segment)) {
-            if (search(child, segments[1..], target, method, params)) |handler| {
+            if (search(child, path.next(), target, method, params)) |handler| {
                 return handler;
             }
         }
@@ -439,6 +458,66 @@ fn destroy(gpa: std.mem.Allocator, node: *Node) void {
 fn probe(ctx: *Context) !Response {
     _ = ctx;
     return .{ .body = "ok\n" };
+}
+
+test "segment overflow rejects definitions and cannot match a truncated request" {
+    const limit_path = "/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x";
+    const overflow_path = limit_path ++ "/unexpected";
+    try std.testing.expectError(error.TooManySegments, Router.init(std.testing.allocator, &.{
+        .{ .method = .GET, .path = overflow_path, .handler = probe },
+    }));
+    var router = try Router.init(std.testing.allocator, &.{
+        .{ .method = .GET, .path = limit_path, .handler = probe },
+    });
+    defer router.deinit();
+    var params: Params = .{};
+    try std.testing.expect(params.push("existing", "retained"));
+    try std.testing.expect(router.matchEntryRef(.GET, limit_path ++ "/", &params) != null);
+    try std.testing.expect(router.match(.GET, overflow_path, &params) == null);
+    try std.testing.expect(router.matchBody(.GET, overflow_path, &params) == null);
+    try std.testing.expect(router.matchEntry(.GET, overflow_path, &params) == null);
+    try std.testing.expectEqual(@as(usize, 1), params.len);
+    var allowed: [8]std.http.Method = undefined;
+    try std.testing.expectEqual(@as(usize, 0), router.allowedMethods(overflow_path, &allowed));
+
+    var wildcard = try Router.init(std.testing.allocator, &.{
+        .{ .method = .GET, .path = "/x/*rest", .handler = probe },
+    });
+    defer wildcard.deinit();
+    var captures: Params = .{};
+    try std.testing.expect(wildcard.match(.GET, overflow_path ++ "/", &captures) != null);
+    try std.testing.expectEqualStrings(overflow_path[2..] ++ "/", captures.get("rest").?);
+    try std.testing.expectEqual(@as(usize, 2), wildcard.allowedMethods(overflow_path, &allowed));
+}
+
+test "allowed methods union literal parameter and wildcard backtracking without duplicates" {
+    var router = try Router.init(std.testing.allocator, &.{
+        .{ .method = .POST, .path = "/files/fixed/end", .handler = probe },
+        .{ .method = .GET, .path = "/files/:first/end", .handler = probe },
+        .{ .method = .HEAD, .path = "/files/:second/end", .handler = probe },
+        .{ .method = .DELETE, .path = "/files/*rest", .handler = probe },
+        .{ .method = .POST, .path = "/files/*other", .handler = probe },
+    });
+    defer router.deinit();
+    var allowed: [8]std.http.Method = undefined;
+    const count = router.allowedMethods("/files/fixed/end/", &allowed);
+    try std.testing.expectEqualSlices(std.http.Method, &.{ .POST, .GET, .HEAD, .DELETE }, allowed[0..count]);
+    for (allowed[0..count]) |method| {
+        var params: Params = .{};
+        try std.testing.expect(router.matchEntryRef(method, "/files/fixed/end/", &params) != null);
+    }
+    var params: Params = .{};
+    try std.testing.expect(params.push("existing", "retained"));
+    try std.testing.expect(router.matchEntryRef(.PATCH, "/files/fixed/end", &params) == null);
+    try std.testing.expectEqual(@as(usize, 1), params.len);
+    try std.testing.expect(router.matchEntryRef(.DELETE, "/files/fixed/end", &params) != null);
+    try std.testing.expectEqual(@as(usize, 2), params.len);
+    try std.testing.expect(params.get("first") == null);
+    try std.testing.expect(params.get("second") == null);
+    try std.testing.expectEqualStrings("/fixed/end", params.get("rest").?);
+    var short: [2]std.http.Method = undefined;
+    try std.testing.expectEqual(@as(usize, 2), router.allowedMethods("/files/fixed/end", &short));
+    try std.testing.expectEqualSlices(std.http.Method, &.{ .POST, .GET }, &short);
 }
 
 test "route groups preserve pre-body policies through insertion and matching" {
@@ -619,8 +698,7 @@ test "literal method mismatch falls back to a parameter without changing path pr
 
     var allowed: [8]std.http.Method = undefined;
     const count = router.allowedMethods("/items/fixed", &allowed);
-    try std.testing.expectEqual(@as(usize, 1), count);
-    try std.testing.expectEqual(std.http.Method.POST, allowed[0]);
+    try std.testing.expectEqualSlices(std.http.Method, &.{ .POST, .GET, .HEAD, .DELETE }, allowed[0..count]);
 }
 
 test "parameter alternatives retain order and roll captures back before wildcard fallback" {
@@ -663,11 +741,9 @@ test "parameter alternatives retain order and roll captures back before wildcard
 
     var allowed: [8]std.http.Method = undefined;
     const parameter_count = router.allowedMethods("/files/value/right", &allowed);
-    try std.testing.expectEqual(@as(usize, 1), parameter_count);
-    try std.testing.expectEqual(std.http.Method.POST, allowed[0]);
+    try std.testing.expectEqualSlices(std.http.Method, &.{ .POST, .DELETE, .GET, .HEAD }, allowed[0..parameter_count]);
     const wildcard_count = router.allowedMethods("/files/value/unknown", &allowed);
-    try std.testing.expectEqual(@as(usize, 1), wildcard_count);
-    try std.testing.expectEqual(std.http.Method.DELETE, allowed[0]);
+    try std.testing.expectEqualSlices(std.http.Method, &.{ .DELETE, .GET, .HEAD }, allowed[0..wildcard_count]);
 }
 
 test "router initialization cleans up every failed allocation while inserting child groups" {

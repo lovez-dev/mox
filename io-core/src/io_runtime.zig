@@ -8,424 +8,511 @@
 //! sockets, drive native cancellation, consume completions and release their IDs.
 
 const std = @import("std");
-const native = @import("native.zig");
+const native_backend = @import("native.zig");
+const native = native_backend;
 const clock_module = @import("clock.zig");
 const timers = @import("timer_wheel.zig");
 const scheduler_module = @import("scheduler.zig");
 
-pub const IoRuntime = struct {
-    const Self = @This();
+pub const IoRuntime = RuntimeWithNative(native_backend);
 
-    pub const Options = struct {
-        io: native.Options = .{},
-        ready_capacity: usize = 1024,
-        /// Maximum task callbacks executed by one runOnce call; must be positive.
-        task_budget: usize = 64,
-        clock: clock_module.Clock = .{},
-    };
+// Exercise timeout policy with the actual io_uring owner and an injected CQE queue.
+fn RuntimeWithNative(comptime backend: type) type {
+    return struct {
+        const Self = @This();
 
-    pub const OperationOptions = struct {
-        user_data: usize = 0,
-        /// Absolute monotonic nanoseconds, in this runtime's clock epoch.
-        /// Use deadlineAfter for checked conversion from a relative timeout.
-        deadline_ns: ?u64 = null,
-    };
-
-    pub const State = enum { running, draining, stopped, deinitialized };
-    pub const Task = scheduler_module.Scheduler.Task;
-    pub const Completion = native.Completion;
-    pub const Error = native.Error || clock_module.Error || error{
-        Reentrant,
-        DeadlineOverflow,
-        OutstandingTasks,
-    };
-    pub const InitError = Error || native.InitError || timers.TimerWheel.InitError ||
-        scheduler_module.Scheduler.InitError;
-
-    const Meta = struct {
-        id: ?native.OperationId = null,
-        timer: ?timers.TimerId = null,
-        delivered: bool = false,
-        cancellation_due: bool = false,
-        timed_out: bool = false,
-    };
-
-    allocator: std.mem.Allocator,
-    loop: native.Loop,
-    deadlines: timers.TimerWheel,
-    ready: scheduler_module.Scheduler,
-    metadata: []Meta,
-    deadline_owners: []?native.OperationId,
-    clock: clock_module.Clock,
-    last_now_ns: u64,
-    task_budget: usize,
-    active_operations: usize = 0,
-    cancellations_due: usize = 0,
-    lifecycle: State = .running,
-    driving: bool = false,
-
-    /// Allocates all storage up front. Failure releases partially initialized
-    /// resources. The allocator and custom clock context must outlive the runtime.
-    pub fn init(allocator: std.mem.Allocator, options: Options) InitError!Self {
-        if (options.task_budget == 0) return error.InvalidOptions;
-        const initial_now = try options.clock.now();
-        var loop = try native.Loop.init(allocator, options.io);
-        errdefer loop.deinit() catch unreachable;
-        var deadlines = try timers.TimerWheel.init(allocator, options.io.max_operations);
-        errdefer deadlines.deinit();
-        var ready = try scheduler_module.Scheduler.init(allocator, .{
-            .capacity = options.ready_capacity,
-        });
-        errdefer ready.deinit() catch unreachable;
-        const metadata = try allocator.alloc(Meta, options.io.max_operations);
-        errdefer allocator.free(metadata);
-        @memset(metadata, .{});
-        const deadline_owners = try allocator.alloc(?native.OperationId, options.io.max_operations);
-        @memset(deadline_owners, null);
-        return .{
-            .allocator = allocator,
-            .loop = loop,
-            .deadlines = deadlines,
-            .ready = ready,
-            .metadata = metadata,
-            .deadline_owners = deadline_owners,
-            .clock = options.clock,
-            .last_now_ns = initial_now,
-            .task_budget = options.task_budget,
+        pub const Options = struct {
+            io: backend.Options = .{},
+            ready_capacity: usize = 1024,
+            /// Maximum task callbacks executed by one runOnce call; must be positive.
+            task_budget: usize = 64,
+            clock: clock_module.Clock = .{},
         };
-    }
 
-    /// Refuses destruction with open sockets, operations, queued tasks or an active
-    /// callback. Failure preserves the runtime so the owner can finish cleanup.
-    pub fn deinit(self: *Self) Error!void {
-        if (self.lifecycle == .deinitialized) return;
-        if (self.driving) return error.Reentrant;
-        if (self.active_operations != 0) return error.OutstandingOperations;
-        if (self.ready.pendingCount() != 0) return error.OutstandingTasks;
-        try self.loop.deinit();
-        self.ready.deinit() catch unreachable;
-        self.deadlines.deinit();
-        self.allocator.free(self.deadline_owners);
-        self.allocator.free(self.metadata);
-        self.metadata = &.{};
-        self.deadline_owners = &.{};
-        self.lifecycle = .deinitialized;
-    }
-
-    pub fn state(self: *const Self) State {
-        return self.lifecycle;
-    }
-
-    /// Reads and validates monotonic time without silently accepting clock regressions.
-    pub fn now(self: *Self) Error!u64 {
-        if (self.lifecycle == .deinitialized) return error.Closed;
-        const value = try self.clock.now();
-        if (value < self.last_now_ns) return error.ClockRegression;
-        self.last_now_ns = value;
-        return value;
-    }
-
-    pub fn deadlineAfter(self: *Self, duration_ns: u64) Error!u64 {
-        return std.math.add(u64, try self.now(), duration_ns) catch error.DeadlineOverflow;
-    }
-
-    pub fn listen(
-        self: *Self,
-        address: native.Address,
-        options: native.ListenOptions,
-    ) Error!native.Listener {
-        try self.checkAdmission();
-        return self.loop.listen(address, options);
-    }
-
-    pub fn localAddress(self: *Self, socket: native.Socket) Error!native.Address {
-        if (self.lifecycle == .deinitialized) return error.Closed;
-        return self.loop.localAddress(socket);
-    }
-
-    pub fn submitAccept(
-        self: *Self,
-        listener: native.Listener,
-        options: OperationOptions,
-    ) Error!native.OperationId {
-        try self.checkAdmission();
-        const timer = try self.reserveDeadline(options);
-        errdefer self.discardTimer(timer);
-        const id = try self.loop.submitAccept(listener, options.user_data);
-        self.track(id, timer);
-        return id;
-    }
-
-    /// Successful connected completions transfer a new stream to the caller.
-    /// A failed or cancelled connection leaves no socket for the caller to close.
-    pub fn submitConnect(
-        self: *Self,
-        address: native.Address,
-        options: OperationOptions,
-    ) Error!native.OperationId {
-        try self.checkAdmission();
-        const timer = try self.reserveDeadline(options);
-        errdefer self.discardTimer(timer);
-        const id = try self.loop.submitConnect(address, options.user_data);
-        self.track(id, timer);
-        return id;
-    }
-
-    pub fn submitRead(
-        self: *Self,
-        stream: native.Stream,
-        buffer: []u8,
-        options: OperationOptions,
-    ) Error!native.OperationId {
-        try self.checkAdmission();
-        const timer = try self.reserveDeadline(options);
-        errdefer self.discardTimer(timer);
-        const id = try self.loop.submitRead(stream, buffer, options.user_data);
-        self.track(id, timer);
-        return id;
-    }
-
-    pub fn submitWrite(
-        self: *Self,
-        stream: native.Stream,
-        bytes: []const u8,
-        options: OperationOptions,
-    ) Error!native.OperationId {
-        try self.checkAdmission();
-        const timer = try self.reserveDeadline(options);
-        errdefer self.discardTimer(timer);
-        const id = try self.loop.submitWrite(stream, bytes, options.user_data);
-        self.track(id, timer);
-        return id;
-    }
-
-    /// Requests cancellation without shortening the operation's buffer lifetime.
-    /// Explicit cancellation clears a deadline only after the backend accepts it.
-    pub fn cancel(self: *Self, id: native.OperationId) Error!void {
-        const meta = try self.metaFor(id);
-        if (meta.delivered) return error.InvalidHandle;
-        try self.loop.cancel(id);
-        self.discardTimer(meta.timer);
-        meta.timer = null;
-        if (meta.cancellation_due) self.cancellations_due -= 1;
-        meta.cancellation_due = false;
-    }
-
-    pub fn close(self: *Self, socket: native.Socket) Error!void {
-        if (self.lifecycle == .deinitialized) return error.Closed;
-        return self.loop.close(socket);
-    }
-
-    /// Queues an owner-thread callback. Context stays borrowed through its return.
-    /// Callback execution is FIFO and bounded by task_budget per runOnce call.
-    pub fn enqueue(self: *Self, task: Task) Error!void {
-        try self.checkAdmission();
-        return self.ready.enqueue(task);
-    }
-
-    /// Drives a bounded task batch and native I/O. The poll wait is capped by the
-    /// nearest deadline. Tasks executed during this call force a nonblocking poll,
-    /// so a finite ready batch never leads to an unexpected indefinite wait.
-    ///
-    /// Expiry requests native cancellation. A resulting cancelled completion is
-    /// reported as failure(TimedOut), after native retirement. A racing success or
-    /// other terminal failure wins and is preserved. Deadlines are not hard realtime.
-    pub fn runOnce(self: *Self, timeout_ns: ?u64) Error!void {
-        try self.runOnceWithDeadline(timeout_ns, null);
-    }
-
-    /// Drives the runtime with an absolute upper bound on the native wait.
-    /// The deadline uses this runtime's monotonic clock epoch. Ready tasks run
-    /// before the fresh clock snapshot used for both deadline calculations.
-    pub fn runOnceUntil(self: *Self, deadline_ns: u64, max_wait_ns: u64) Error!void {
-        try self.runOnceWithDeadline(max_wait_ns, deadline_ns);
-    }
-
-    fn runOnceWithDeadline(
-        self: *Self,
-        timeout_ns: ?u64,
-        wait_deadline_ns: ?u64,
-    ) Error!void {
-        if (self.lifecycle == .deinitialized) return error.Closed;
-        if (self.driving) return error.Reentrant;
-        self.driving = true;
-        defer self.driving = false;
-
-        const tasks_run = self.ready.runReady(self.task_budget) catch |err| switch (err) {
-            error.Closed => 0,
-            error.Reentrant => return error.Reentrant,
+        pub const OperationOptions = struct {
+            user_data: usize = 0,
+            /// Absolute monotonic nanoseconds, in this runtime's clock epoch.
+            /// Use deadlineAfter for checked conversion from a relative timeout.
+            deadline_ns: ?u64 = null,
         };
-        // Task callbacks have returned before this snapshot, so newly admitted
-        // operation deadlines and the caller's absolute wait bound use fresh time.
-        const before = if (self.deadlines.nextDeadline() != null or wait_deadline_ns != null)
-            try self.now()
-        else
-            self.last_now_ns;
-        try self.expireDeadlines(before);
 
-        var wait = timeout_ns;
-        if (wait_deadline_ns) |deadline| {
-            const remaining = deadline -| before;
-            wait = if (wait) |duration| @min(duration, remaining) else remaining;
-        }
-        if (tasks_run != 0 or self.ready.pendingCount() != 0 or self.lifecycle == .stopped) {
-            wait = 0;
-        }
-        if (self.deadlines.nextDeadline()) |deadline| {
-            const remaining = deadline -| before;
-            wait = if (wait) |duration| @min(duration, remaining) else remaining;
-        }
-        _ = try self.loop.runOnce(wait);
+        pub const State = enum { running, draining, stopped, deinitialized };
+        pub const Task = scheduler_module.Scheduler.Task;
+        pub const Completion = backend.Completion;
+        pub const Error = backend.Error || clock_module.Error || error{
+            Reentrant,
+            DeadlineOverflow,
+            OutstandingTasks,
+        };
+        pub const InitError = Error || backend.InitError || timers.TimerWheel.InitError ||
+            scheduler_module.Scheduler.InitError;
 
-        // Polling may have blocked. Never reuse the pre-poll time for a deadline;
-        // cancellation retries alone do not depend on a new clock reading.
-        const after = if (self.deadlines.nextDeadline() != null)
-            try self.now()
-        else
-            self.last_now_ns;
-        try self.expireDeadlines(after);
-        self.finishShutdown();
-    }
+        const Meta = struct {
+            id: ?backend.OperationId = null,
+            timer: ?timers.TimerId = null,
+            delivered: bool = false,
+            cancellation_due: bool = false,
+            timed_out: bool = false,
+        };
 
-    /// Delivers exactly one native completion. Timeout never synthesizes an early
-    /// completion: borrowed buffers are safe to reuse only after release(id).
-    pub fn takeCompleted(self: *Self) Error!?Completion {
-        if (self.lifecycle == .deinitialized) return error.Closed;
-        var completion = (try self.loop.takeCompleted()) orelse return null;
-        const meta = try self.metaFor(completion.id);
-        self.discardTimer(meta.timer);
-        meta.timer = null;
-        meta.delivered = true;
-        if (meta.cancellation_due) self.cancellations_due -= 1;
-        meta.cancellation_due = false;
-        if (meta.timed_out and completion.result == .cancelled) {
-            completion.result = .{ .failure = error.TimedOut };
-        }
-        return completion;
-    }
+        allocator: std.mem.Allocator,
+        loop: backend.Loop,
+        deadlines: timers.TimerWheel,
+        ready: scheduler_module.Scheduler,
+        metadata: []Meta,
+        deadline_owners: []?backend.OperationId,
+        clock: clock_module.Clock,
+        last_now_ns: u64,
+        task_budget: usize,
+        active_operations: usize = 0,
+        cancellations_due: usize = 0,
+        lifecycle: State = .running,
+        driving: bool = false,
 
-    pub fn release(self: *Self, id: native.OperationId) Error!void {
-        const meta = try self.metaFor(id);
-        if (!meta.delivered) return error.InvalidHandle;
-        try self.loop.release(id);
-        meta.* = .{};
-        self.active_operations -= 1;
-        self.finishShutdown();
-    }
-
-    /// Freezes admission and requests cancellation of every undelivered operation.
-    /// Continue driving until all completions arrive, close all owned sockets, then
-    /// release completions and deinit. Queued callbacks still run during draining.
-    /// Repeated calls retry cancellations that previously failed.
-    pub fn beginShutdown(self: *Self) Error!void {
-        if (self.lifecycle == .deinitialized) return error.Closed;
-        if (self.lifecycle == .running) {
-            self.lifecycle = .draining;
-            self.ready.beginShutdown();
-        }
-        var first_error: ?Error = null;
-        for (self.metadata) |*meta| {
-            const id = meta.id orelse continue;
-            if (meta.delivered) continue;
-            self.loop.cancel(id) catch |err| {
-                // A terminal completion may already be queued on either backend.
-                if (!isTerminalCancellation(err)) {
-                    first_error = first_error orelse err;
-                    continue;
-                }
+        /// Allocates all storage up front. Failure releases partially initialized
+        /// resources. The allocator and custom clock context must outlive the runtime.
+        pub fn init(allocator: std.mem.Allocator, options: Options) InitError!Self {
+            if (options.task_budget == 0) return error.InvalidOptions;
+            const initial_now = try options.clock.now();
+            var loop = try backend.Loop.init(allocator, options.io);
+            errdefer loop.deinit() catch unreachable;
+            var deadlines = try timers.TimerWheel.init(allocator, options.io.max_operations);
+            errdefer deadlines.deinit();
+            var ready = try scheduler_module.Scheduler.init(allocator, .{
+                .capacity = options.ready_capacity,
+            });
+            errdefer ready.deinit() catch unreachable;
+            const metadata = try allocator.alloc(Meta, options.io.max_operations);
+            errdefer allocator.free(metadata);
+            @memset(metadata, .{});
+            const deadline_owners = try allocator.alloc(?backend.OperationId, options.io.max_operations);
+            @memset(deadline_owners, null);
+            return .{
+                .allocator = allocator,
+                .loop = loop,
+                .deadlines = deadlines,
+                .ready = ready,
+                .metadata = metadata,
+                .deadline_owners = deadline_owners,
+                .clock = options.clock,
+                .last_now_ns = initial_now,
+                .task_budget = options.task_budget,
             };
+        }
+
+        /// Refuses destruction with open sockets, operations, queued tasks or an active
+        /// callback. Failure preserves the runtime so the owner can finish cleanup.
+        pub fn deinit(self: *Self) Error!void {
+            if (self.lifecycle == .deinitialized) return;
+            if (self.driving) return error.Reentrant;
+            if (self.active_operations != 0) return error.OutstandingOperations;
+            if (self.ready.pendingCount() != 0) return error.OutstandingTasks;
+            try self.loop.deinit();
+            self.ready.deinit() catch unreachable;
+            self.deadlines.deinit();
+            self.allocator.free(self.deadline_owners);
+            self.allocator.free(self.metadata);
+            self.metadata = &.{};
+            self.deadline_owners = &.{};
+            self.lifecycle = .deinitialized;
+        }
+
+        pub fn state(self: *const Self) State {
+            return self.lifecycle;
+        }
+
+        /// Reads and validates monotonic time without silently accepting clock regressions.
+        pub fn now(self: *Self) Error!u64 {
+            if (self.lifecycle == .deinitialized) return error.Closed;
+            const value = try self.clock.now();
+            if (value < self.last_now_ns) return error.ClockRegression;
+            self.last_now_ns = value;
+            return value;
+        }
+
+        pub fn deadlineAfter(self: *Self, duration_ns: u64) Error!u64 {
+            return std.math.add(u64, try self.now(), duration_ns) catch error.DeadlineOverflow;
+        }
+
+        pub fn listen(
+            self: *Self,
+            address: backend.Address,
+            options: backend.ListenOptions,
+        ) Error!backend.Listener {
+            try self.checkAdmission();
+            return self.loop.listen(address, options);
+        }
+
+        pub fn localAddress(self: *Self, socket: backend.Socket) Error!backend.Address {
+            if (self.lifecycle == .deinitialized) return error.Closed;
+            return self.loop.localAddress(socket);
+        }
+
+        pub fn submitAccept(
+            self: *Self,
+            listener: backend.Listener,
+            options: OperationOptions,
+        ) Error!backend.OperationId {
+            try self.checkAdmission();
+            const timer = try self.reserveDeadline(options);
+            errdefer self.discardTimer(timer);
+            const id = try self.loop.submitAccept(listener, options.user_data);
+            self.track(id, timer);
+            return id;
+        }
+
+        /// Successful connected completions transfer a new stream to the caller.
+        /// A failed or cancelled connection leaves no socket for the caller to close.
+        pub fn submitConnect(
+            self: *Self,
+            address: backend.Address,
+            options: OperationOptions,
+        ) Error!backend.OperationId {
+            try self.checkAdmission();
+            const timer = try self.reserveDeadline(options);
+            errdefer self.discardTimer(timer);
+            const id = try self.loop.submitConnect(address, options.user_data);
+            self.track(id, timer);
+            return id;
+        }
+
+        pub fn submitRead(
+            self: *Self,
+            stream: backend.Stream,
+            buffer: []u8,
+            options: OperationOptions,
+        ) Error!backend.OperationId {
+            try self.checkAdmission();
+            const timer = try self.reserveDeadline(options);
+            errdefer self.discardTimer(timer);
+            const id = try self.loop.submitRead(stream, buffer, options.user_data);
+            self.track(id, timer);
+            return id;
+        }
+
+        pub fn submitWrite(
+            self: *Self,
+            stream: backend.Stream,
+            bytes: []const u8,
+            options: OperationOptions,
+        ) Error!backend.OperationId {
+            try self.checkAdmission();
+            const timer = try self.reserveDeadline(options);
+            errdefer self.discardTimer(timer);
+            const id = try self.loop.submitWrite(stream, bytes, options.user_data);
+            self.track(id, timer);
+            return id;
+        }
+
+        /// Requests cancellation without shortening the operation's buffer lifetime.
+        /// Once accepted, the native backend retains asynchronous cancellation retries.
+        /// Explicit cancellation clears a deadline only after the backend accepts it.
+        pub fn cancel(self: *Self, id: backend.OperationId) Error!void {
+            const meta = try self.metaFor(id);
+            if (meta.delivered) return error.InvalidHandle;
+            try self.loop.cancel(id);
             self.discardTimer(meta.timer);
             meta.timer = null;
             if (meta.cancellation_due) self.cancellations_due -= 1;
             meta.cancellation_due = false;
         }
-        self.finishShutdown();
-        if (first_error) |err| return err;
-    }
 
-    fn checkAdmission(self: *const Self) Error!void {
-        if (self.lifecycle != .running) return error.Closed;
-    }
-
-    fn reserveDeadline(self: *Self, options: OperationOptions) Error!?timers.TimerId {
-        const deadline = options.deadline_ns orelse return null;
-        return try self.deadlines.schedule(deadline, 0);
-    }
-
-    fn discardTimer(self: *Self, timer: ?timers.TimerId) void {
-        if (timer) |id| {
-            _ = self.deadlines.cancel(id);
-            self.deadline_owners[id.index] = null;
-        }
-    }
-
-    fn track(self: *Self, id: native.OperationId, timer: ?timers.TimerId) void {
-        std.debug.assert(id.slot < self.metadata.len and self.metadata[id.slot].id == null);
-        self.metadata[id.slot] = .{ .id = id, .timer = timer };
-        if (timer) |value| self.deadline_owners[value.index] = id;
-        self.active_operations += 1;
-    }
-
-    fn metaFor(self: *Self, id: native.OperationId) Error!*Meta {
-        if (self.lifecycle == .deinitialized or id.slot >= self.metadata.len) {
-            return error.InvalidHandle;
-        }
-        const meta = &self.metadata[id.slot];
-        if (meta.id == null or !std.meta.eql(meta.id.?, id)) return error.InvalidHandle;
-        return meta;
-    }
-
-    fn expireDeadlines(self: *Self, current_ns: u64) Error!void {
-        var expired: [32]timers.Expiration = undefined;
-        while (true) {
-            const batch = try self.deadlines.advance(current_ns, &expired);
-            for (batch) |expiration| {
-                const id = self.deadline_owners[expiration.id.index] orelse continue;
-                self.deadline_owners[expiration.id.index] = null;
-                const meta = try self.metaFor(id);
-                if (meta.timer == null or !std.meta.eql(meta.timer.?, expiration.id)) continue;
-                meta.timer = null;
-                meta.cancellation_due = true;
-                self.cancellations_due += 1;
-            }
-            if (batch.len != expired.len) break;
+        pub fn close(self: *Self, socket: backend.Socket) Error!void {
+            if (self.lifecycle == .deinitialized) return error.Closed;
+            return self.loop.close(socket);
         }
 
-        // Retain cancellation intent on poller errors. The next drive retries it,
-        // instead of silently losing a deadline whose heap entry already expired.
-        if (self.cancellations_due == 0) return;
-        var first_error: ?Error = null;
-        for (self.metadata) |*meta| {
-            if (!meta.cancellation_due) continue;
-            self.loop.cancel(meta.id.?) catch |err| {
-                if (isTerminalCancellation(err)) {
-                    meta.cancellation_due = false;
-                    self.cancellations_due -= 1;
-                    continue;
-                }
-                first_error = first_error orelse err;
-                continue;
+        /// Queues an owner-thread callback. Context stays borrowed through its return.
+        /// Callback execution is FIFO and bounded by task_budget per runOnce call.
+        pub fn enqueue(self: *Self, task: Task) Error!void {
+            try self.checkAdmission();
+            return self.ready.enqueue(task);
+        }
+
+        /// Drives a bounded task batch and backend I/O. The poll wait is capped by the
+        /// nearest deadline. Tasks executed during this call force a nonblocking poll,
+        /// so a finite ready batch never leads to an unexpected indefinite wait.
+        ///
+        /// Expiry requests backend cancellation. A resulting cancelled completion is
+        /// reported as failure(TimedOut), after backend retirement. A racing success or
+        /// other terminal failure wins and is preserved. Deadlines are not hard realtime.
+        pub fn runOnce(self: *Self, timeout_ns: ?u64) Error!void {
+            try self.runOnceWithDeadline(timeout_ns, null);
+        }
+
+        /// Drives the runtime with an absolute upper bound on the backend wait.
+        /// The deadline uses this runtime's monotonic clock epoch. Ready tasks run
+        /// before the fresh clock snapshot used for both deadline calculations.
+        pub fn runOnceUntil(self: *Self, deadline_ns: u64, max_wait_ns: u64) Error!void {
+            try self.runOnceWithDeadline(max_wait_ns, deadline_ns);
+        }
+
+        fn runOnceWithDeadline(
+            self: *Self,
+            timeout_ns: ?u64,
+            wait_deadline_ns: ?u64,
+        ) Error!void {
+            if (self.lifecycle == .deinitialized) return error.Closed;
+            if (self.driving) return error.Reentrant;
+            self.driving = true;
+            defer self.driving = false;
+
+            const tasks_run = self.ready.runReady(self.task_budget) catch |err| switch (err) {
+                error.Closed => 0,
+                error.Reentrant => return error.Reentrant,
             };
+            // Task callbacks have returned before this snapshot, so newly admitted
+            // operation deadlines and the caller's absolute wait bound use fresh time.
+            const before = if (self.deadlines.nextDeadline() != null or wait_deadline_ns != null)
+                try self.now()
+            else
+                self.last_now_ns;
+            try self.expireDeadlines(before);
+
+            var wait = timeout_ns;
+            if (wait_deadline_ns) |deadline| {
+                const remaining = deadline -| before;
+                wait = if (wait) |duration| @min(duration, remaining) else remaining;
+            }
+            if (tasks_run != 0 or self.ready.pendingCount() != 0 or self.lifecycle == .stopped) {
+                wait = 0;
+            }
+            if (self.deadlines.nextDeadline()) |deadline| {
+                const remaining = deadline -| before;
+                wait = if (wait) |duration| @min(duration, remaining) else remaining;
+            }
+            _ = try self.loop.runOnce(wait);
+
+            // Polling may have blocked. Never reuse the pre-poll time for a deadline;
+            // cancellation retries alone do not depend on a new clock reading.
+            const after = if (self.deadlines.nextDeadline() != null)
+                try self.now()
+            else
+                self.last_now_ns;
+            try self.expireDeadlines(after);
+            self.finishShutdown();
+        }
+
+        /// Delivers exactly one backend completion. Timeout never synthesizes an early
+        /// completion: borrowed buffers are safe to reuse only after release(id).
+        pub fn takeCompleted(self: *Self) Error!?Completion {
+            if (self.lifecycle == .deinitialized) return error.Closed;
+            var completion = (try self.loop.takeCompleted()) orelse return null;
+            const meta = try self.metaFor(completion.id);
+            self.discardTimer(meta.timer);
+            meta.timer = null;
+            meta.delivered = true;
+            if (meta.cancellation_due) self.cancellations_due -= 1;
             meta.cancellation_due = false;
-            self.cancellations_due -= 1;
-            meta.timed_out = true;
+            if (meta.timed_out and completion.result == .cancelled) {
+                completion.result = .{ .failure = error.TimedOut };
+            }
+            return completion;
         }
-        if (first_error) |err| return err;
-    }
 
-    fn isTerminalCancellation(err: anyerror) bool {
-        // Native loops intentionally retain their platform-specific error sets.
-        return err == error.InvalidHandle or err == error.InvalidOperation;
-    }
-
-    fn finishShutdown(self: *Self) void {
-        if (self.lifecycle == .draining and self.active_operations == 0 and
-            self.ready.state() == .stopped)
-        {
-            self.lifecycle = .stopped;
+        pub fn release(self: *Self, id: backend.OperationId) Error!void {
+            const meta = try self.metaFor(id);
+            if (!meta.delivered) return error.InvalidHandle;
+            try self.loop.release(id);
+            meta.* = .{};
+            self.active_operations -= 1;
+            self.finishShutdown();
         }
-    }
+
+        /// Freezes admission and requests cancellation of every undelivered operation.
+        /// Continue driving until all completions arrive, close all owned sockets, then
+        /// release completions and deinit. Queued callbacks still run during draining.
+        /// Repeated calls retry cancellations that previously failed.
+        pub fn beginShutdown(self: *Self) Error!void {
+            if (self.lifecycle == .deinitialized) return error.Closed;
+            if (self.lifecycle == .running) {
+                self.lifecycle = .draining;
+                self.ready.beginShutdown();
+            }
+            var first_error: ?Error = null;
+            for (self.metadata) |*meta| {
+                const id = meta.id orelse continue;
+                if (meta.delivered) continue;
+                self.loop.cancel(id) catch |err| {
+                    // A terminal completion may already be queued on either backend.
+                    if (!isTerminalCancellation(err)) {
+                        first_error = first_error orelse err;
+                        continue;
+                    }
+                };
+                self.discardTimer(meta.timer);
+                meta.timer = null;
+                if (meta.cancellation_due) self.cancellations_due -= 1;
+                meta.cancellation_due = false;
+            }
+            self.finishShutdown();
+            if (first_error) |err| return err;
+        }
+
+        fn checkAdmission(self: *const Self) Error!void {
+            if (self.lifecycle != .running) return error.Closed;
+        }
+
+        fn reserveDeadline(self: *Self, options: OperationOptions) Error!?timers.TimerId {
+            const deadline = options.deadline_ns orelse return null;
+            return try self.deadlines.schedule(deadline, 0);
+        }
+
+        fn discardTimer(self: *Self, timer: ?timers.TimerId) void {
+            if (timer) |id| {
+                _ = self.deadlines.cancel(id);
+                self.deadline_owners[id.index] = null;
+            }
+        }
+
+        fn track(self: *Self, id: backend.OperationId, timer: ?timers.TimerId) void {
+            std.debug.assert(id.slot < self.metadata.len and self.metadata[id.slot].id == null);
+            self.metadata[id.slot] = .{ .id = id, .timer = timer };
+            if (timer) |value| self.deadline_owners[value.index] = id;
+            self.active_operations += 1;
+        }
+
+        fn metaFor(self: *Self, id: backend.OperationId) Error!*Meta {
+            if (self.lifecycle == .deinitialized or id.slot >= self.metadata.len) {
+                return error.InvalidHandle;
+            }
+            const meta = &self.metadata[id.slot];
+            if (meta.id == null or !std.meta.eql(meta.id.?, id)) return error.InvalidHandle;
+            return meta;
+        }
+
+        fn expireDeadlines(self: *Self, current_ns: u64) Error!void {
+            var expired: [32]timers.Expiration = undefined;
+            while (true) {
+                const batch = try self.deadlines.advance(current_ns, &expired);
+                for (batch) |expiration| {
+                    const id = self.deadline_owners[expiration.id.index] orelse continue;
+                    self.deadline_owners[expiration.id.index] = null;
+                    const meta = try self.metaFor(id);
+                    if (meta.timer == null or !std.meta.eql(meta.timer.?, expiration.id)) continue;
+                    meta.timer = null;
+                    meta.cancellation_due = true;
+                    self.cancellations_due += 1;
+                }
+                if (batch.len != expired.len) break;
+            }
+
+            // Retain cancellation intent on poller errors. The next drive retries it,
+            // instead of silently losing a deadline whose heap entry already expired.
+            if (self.cancellations_due == 0) return;
+            var first_error: ?Error = null;
+            for (self.metadata) |*meta| {
+                if (!meta.cancellation_due) continue;
+                self.loop.cancel(meta.id.?) catch |err| {
+                    if (isTerminalCancellation(err)) {
+                        meta.cancellation_due = false;
+                        self.cancellations_due -= 1;
+                        continue;
+                    }
+                    first_error = first_error orelse err;
+                    continue;
+                };
+                // Accepted cancellation transfers retry ownership to the native loop,
+                // including asynchronous cancel-CQE failure after this timer is gone.
+                meta.cancellation_due = false;
+                self.cancellations_due -= 1;
+                meta.timed_out = true;
+            }
+            if (first_error) |err| return err;
+        }
+
+        fn isTerminalCancellation(err: anyerror) bool {
+            // Native loops intentionally retain their platform-specific error sets.
+            return err == error.InvalidHandle or err == error.InvalidOperation;
+        }
+
+        fn finishShutdown(self: *Self) void {
+            if (self.lifecycle == .draining and self.active_operations == 0 and
+                self.ready.state() == .stopped)
+            {
+                self.lifecycle = .stopped;
+            }
+        }
+    };
+}
+
+const CancellationTestBackend = struct {
+    const uring_native = @import("native_uring.zig");
+    pub const Loop = uring_native.cancellation_testing.Loop;
+    pub const Options = uring_native.Options;
+    pub const Error = uring_native.Error;
+    pub const InitError = uring_native.InitError;
+    pub const Completion = uring_native.Completion;
+    pub const OperationId = uring_native.OperationId;
+    pub const Address = uring_native.Address;
+    pub const Socket = uring_native.Socket;
+    pub const Stream = uring_native.Stream;
+    pub const Listener = uring_native.Listener;
+    pub const ListenOptions = uring_native.ListenOptions;
 };
+
+test "runtime timeout retains native retry ownership after an accepted cancel CQE fails" {
+    const Runtime = RuntimeWithNative(CancellationTestBackend);
+    for ([_]bool{ false, true }) |target_succeeds| {
+        var clock: TestClock = .{};
+        var runtime = try Runtime.init(std.testing.allocator, .{
+            .io = .{ .max_sockets = 1, .max_operations = 1, .event_batch = 1 },
+            .clock = clock.clock(),
+        });
+        defer runtime.deinit() catch unreachable;
+        runtime.loop.sockets[0].state = .stream;
+        runtime.loop.free_socket = null;
+        const stream: CancellationTestBackend.Stream = .{
+            .instance = runtime.loop.identity,
+            .slot = 0,
+            .generation = runtime.loop.sockets[0].generation,
+        };
+        var buffer: [8]u8 = @splat(0xa5);
+        const id = try runtime.submitRead(stream, &buffer, .{
+            .user_data = 72,
+            .deadline_ns = 10,
+        });
+        clock.value = 10;
+        try runtime.runOnce(0);
+        try std.testing.expectEqual(@as(usize, 1), runtime.loop.ring.cancel_submissions);
+        try std.testing.expectEqual(@as(?u64, null), runtime.deadlines.nextDeadline());
+        try std.testing.expect(runtime.metadata[id.slot].timed_out);
+        try std.testing.expectError(error.InvalidHandle, runtime.release(id));
+
+        // The request was accepted above; failure arrives asynchronously here.
+        runtime.loop.ring.complete(id, true, -11);
+        try runtime.runOnce(null);
+        try std.testing.expectEqual(@as(?Runtime.Completion, null), try runtime.takeCompleted());
+        try std.testing.expectEqual(@as(usize, 1), runtime.active_operations);
+        try std.testing.expectEqualSlices(u8, &@as([8]u8, @splat(0xa5)), &buffer);
+
+        // HTTP's error path begins shutdown, while its ordinary path drives again.
+        // Neither needs to reconstruct the expired timer or duplicate a cancel.
+        try runtime.beginShutdown();
+        try runtime.beginShutdown();
+        try std.testing.expectEqual(@as(usize, 1), runtime.loop.ring.cancel_submissions);
+        try runtime.runOnce(null);
+        try std.testing.expectEqual(@as(usize, 2), runtime.loop.ring.cancel_submissions);
+        runtime.loop.ring.complete(id, false, if (target_succeeds) 3 else -125);
+        try runtime.runOnce(null);
+        try std.testing.expectEqual(@as(?Runtime.Completion, null), try runtime.takeCompleted());
+        try std.testing.expectError(error.InvalidHandle, runtime.release(id));
+        runtime.loop.ring.complete(id, true, if (target_succeeds) -2 else 0);
+        try runtime.runOnce(null);
+        const completion = (try runtime.takeCompleted()).?;
+        try std.testing.expectEqual(id, completion.id);
+        try std.testing.expectEqual(@as(usize, 72), completion.user_data);
+        if (target_succeeds) {
+            try std.testing.expectEqual(@as(usize, 3), completion.result.read.bytes);
+        } else {
+            try std.testing.expectEqual(error.TimedOut, completion.result.failure);
+        }
+        try runtime.release(id);
+        try std.testing.expectEqual(Runtime.State.stopped, runtime.state());
+        try std.testing.expectEqual(@as(?Runtime.Completion, null), try runtime.takeCompleted());
+        try std.testing.expectEqual(@as(u32, 0), runtime.loop.ring.outstanding_count);
+    }
+}
 
 const TestClock = struct {
     value: u64 = 0,

@@ -271,6 +271,34 @@ fn events(writer: mox.sse.Writer) bool {
     return false;
 }
 
+// Session callbacks have no application-state argument. These atomics belong to this
+// fixture process; delayed-event scenarios open one stream at a time.
+var delayed_event_calls: std.atomic.Value(usize) = .init(0);
+var websocket_closes: std.atomic.Value(usize) = .init(0);
+
+fn delayedEvents(writer: mox.sse.Writer) bool {
+    if (delayed_event_calls.fetchAdd(1, .acq_rel) == 0) {
+        writer.setTick(40);
+        return true;
+    }
+    writer.send("delayed", "after half-close");
+    writer.close();
+    return false;
+}
+
+fn delayedSse(_: *mox.server.Context) !mox.response.Response {
+    delayed_event_calls.store(0, .release);
+    return mox.response.Response.sse(delayedEvents);
+}
+
+fn websocketCloseCount(ctx: *mox.server.Context) !mox.response.Response {
+    return .{ .body = try std.fmt.allocPrint(
+        ctx.gpa,
+        "{d}\n",
+        .{websocket_closes.load(.acquire)},
+    ) };
+}
+
 fn sse(_: *mox.server.Context) !mox.response.Response {
     return mox.response.Response.sse(events);
 }
@@ -279,6 +307,7 @@ fn wsEcho(conn: mox.websocket.Connection, message: mox.websocket.Message) void {
     switch (message.opcode) {
         .text => conn.sendText(message.data) catch conn.close(),
         .binary => conn.sendBinary(message.data) catch conn.close(),
+        .close => _ = websocket_closes.fetchAdd(1, .release),
         else => {},
     }
 }
@@ -372,6 +401,8 @@ pub fn main(init: std.process.Init) !void {
         .{ .method = .GET, .path = "/stream", .handler = stream },
         .{ .method = .GET, .path = "/stream-closed", .handler = streamClosed },
         .{ .method = .GET, .path = "/events", .handler = sse },
+        .{ .method = .GET, .path = "/events-delayed", .handler = delayedSse },
+        .{ .method = .GET, .path = "/ws-closes", .handler = websocketCloseCount },
         .{ .method = .GET, .path = "/ws", .handler = websocket },
         .{ .method = .GET, .path = "/ws-worker", .handler = websocketBlocking },
         .{ .method = .POST, .path = "/shutdown", .handler = shutdown },

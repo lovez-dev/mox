@@ -7,7 +7,8 @@ pub const Part = struct {
     /// Content-Disposition name parameter.
     name: []const u8 = "",
 
-    /// Optional Content-Disposition filename parameter.
+    /// Optional Content-Disposition filename parameter. Quoted-pair escapes remain
+    /// encoded in this borrowed slice; no unescaping allocation is performed.
     filename: []const u8 = "",
 
     /// Optional Content-Type; an empty value implies text/plain.
@@ -20,6 +21,7 @@ pub const Part = struct {
 pub const ParseError = error{
     MissingBoundary,
     InvalidBoundary,
+    InvalidParameter,
     TruncatedBody,
     TooManyParts,
 };
@@ -64,7 +66,7 @@ pub const StreamParser = struct {
         if (boundary.len == 0) {
             return error.MissingBoundary;
         }
-        if (boundary.len > 126) {
+        if (!validBoundary(boundary)) {
             return error.InvalidBoundary;
         }
         const owned_boundary = try allocator.dupe(u8, boundary);
@@ -138,22 +140,25 @@ pub const StreamParser = struct {
                     if (self.parts == max_parts) {
                         return self.fail(error.TooManyParts);
                     }
-                    const part = parsePartHeaders(self.pending.items[0..end]);
+                    const part = parsePartHeaders(self.pending.items[0..end]) catch |err|
+                        return self.fail(err);
                     self.parts += 1;
                     try handler(state, .{ .part_begin = part });
                     self.consume(end + 4);
                     self.state = .data;
                 },
                 .data => {
-                    if (std.mem.indexOf(u8, self.pending.items, self.delimiter)) |at| {
-                        if (at > 0) {
-                            try handler(state, .{ .part_data = self.pending.items[0..at] });
+                    if (findDelimiter(self.pending.items, self.delimiter, final)) |match| {
+                        if (match.at > 0) {
+                            try handler(state, .{ .part_data = self.pending.items[0..match.at] });
                         }
-                        self.consume(at + self.delimiter.len);
+                        self.consume(match.at);
+                        if (match.incomplete) break;
+                        self.consume(self.delimiter.len);
                         try handler(state, .part_end);
                         self.state = .boundary_suffix;
                     } else {
-                        const safe = self.pending.items.len -| (self.delimiter.len - 1);
+                        const safe = self.pending.items.len -| (self.delimiter.len + 3);
                         if (safe > 0) {
                             try handler(state, .{ .part_data = self.pending.items[0..safe] });
                             self.consume(safe);
@@ -221,7 +226,7 @@ pub const StreamParser = struct {
     }
 };
 
-fn parsePartHeaders(headers: []const u8) Part {
+fn parsePartHeaders(headers: []const u8) ParseError!Part {
     var part = Part{};
     var lines = std.mem.splitSequence(u8, headers, "\r\n");
     while (lines.next()) |line| {
@@ -229,8 +234,8 @@ fn parsePartHeaders(headers: []const u8) Part {
         const name = std.mem.trim(u8, line[0..colon], " \t");
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(name, "content-disposition")) {
-            part.name = extractParam(value, "name") orelse "";
-            part.filename = extractParam(value, "filename") orelse "";
+            part.name = (try extractParam(value, "name")) orelse "";
+            part.filename = (try extractParam(value, "filename")) orelse "";
         } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
             part.content_type = value;
         }
@@ -238,22 +243,50 @@ fn parsePartHeaders(headers: []const u8) Part {
     return part;
 }
 
-/// Extract the boundary parameter from Content-Type without allocating.
+/// Extract a complete, case-insensitive boundary parameter without allocating.
+/// Malformed or ambiguous parameters return null; the result borrows Content-Type.
 pub fn extractBoundary(content_type: []const u8) ?[]const u8 {
-    const kw = "boundary=";
-    const idx = std.mem.indexOf(u8, content_type, kw) orelse return null;
-    var val = content_type[idx + kw.len ..];
-    if (val.len > 0 and val[0] == '"') {
-        val = val[1..];
-        if (std.mem.indexOfScalar(u8, val, '"')) |end| {
-            val = val[0..end];
-        }
-    } else {
-        if (std.mem.indexOfAny(u8, val, " \t;")) |end| {
-            val = val[0..end];
+    const boundary = (extractParam(content_type, "boundary") catch return null) orelse
+        return null;
+    return if (validBoundary(boundary)) boundary else null;
+}
+
+fn validBoundary(boundary: []const u8) bool {
+    if (boundary.len == 0 or boundary.len > 126 or boundary[boundary.len - 1] == ' ') {
+        return false;
+    }
+    for (boundary) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and
+            std.mem.indexOfScalar(u8, "'()+_,-./:=? ", byte) == null)
+        {
+            return false;
         }
     }
-    return if (val.len > 0) val else null;
+    return true;
+}
+
+const DelimiterMatch = struct {
+    at: usize,
+    incomplete: bool = false,
+};
+
+/// Ignore prefix collisions inside payload bytes, including complete delimiters
+/// with an invalid suffix. Retain undecidable suffixes until the next feed.
+fn findDelimiter(bytes: []const u8, delimiter: []const u8, final: bool) ?DelimiterMatch {
+    var offset: usize = 0;
+    while (std.mem.indexOf(u8, bytes[offset..], delimiter)) |relative| {
+        const at = offset + relative;
+        const suffix = bytes[at + delimiter.len ..];
+        if (suffix.len < 2) return .{ .at = at, .incomplete = !final };
+        if (std.mem.startsWith(u8, suffix, "\r\n")) return .{ .at = at };
+        if (std.mem.startsWith(u8, suffix, "--")) {
+            if (suffix.len == 2 and final) return .{ .at = at };
+            if (suffix.len < 4 and !final) return .{ .at = at, .incomplete = true };
+            if (std.mem.startsWith(u8, suffix[2..], "\r\n")) return .{ .at = at };
+        }
+        offset = at + 1;
+    }
+    return null;
 }
 
 /// Write parsed parts into out and return their count.
@@ -266,91 +299,37 @@ pub fn parse(
     if (boundary.len == 0) {
         return error.MissingBoundary;
     }
-    var delim_buf: [128]u8 = undefined;
-    if (boundary.len + 2 > delim_buf.len) {
-        return error.InvalidBoundary;
-    }
-    delim_buf[0] = '-';
-    delim_buf[1] = '-';
-    @memcpy(delim_buf[2 .. 2 + boundary.len], boundary);
-    const delim = delim_buf[0 .. 2 + boundary.len];
-
-    var pos: usize = 0;
+    if (!validBoundary(boundary)) return error.InvalidBoundary;
+    var delim_buf: [130]u8 = undefined;
+    @memcpy(delim_buf[0..4], "\r\n--");
+    @memcpy(delim_buf[4 .. 4 + boundary.len], boundary);
+    const delimiter = delim_buf[0 .. 4 + boundary.len];
+    const first = delimiter[2..];
+    // Preserve buffered preambles, but require a boundary at the start of a line.
+    var pos = if (std.mem.startsWith(u8, body, first)) first.len else blk: {
+        const match = findDelimiter(body, delimiter, true) orelse return error.TruncatedBody;
+        break :blk match.at + delimiter.len;
+    };
     var count: usize = 0;
-    var closed = false;
-
-    pos = std.mem.indexOf(u8, body, delim) orelse return error.TruncatedBody;
-    pos += delim.len;
-    if (pos + 2 > body.len) {
-        return error.TruncatedBody;
-    }
-    if (body[pos] == '-' and body[pos + 1] == '-') {
-        pos += 2;
-        if (pos == body.len or (pos + 2 == body.len and std.mem.eql(u8, body[pos..], "\r\n"))) {
-            return 0;
+    while (true) {
+        const suffix = body[pos..];
+        if (std.mem.eql(u8, suffix, "--") or std.mem.eql(u8, suffix, "--\r\n")) {
+            return count;
         }
-        return error.TruncatedBody;
-    }
-    if (body[pos] != '\r' or body[pos + 1] != '\n') {
-        return error.TruncatedBody;
-    }
-    pos += 2;
-
-    while (pos < body.len) {
-        const next = std.mem.indexOf(u8, body[pos..], delim) orelse return error.TruncatedBody;
-        const part_raw = body[pos .. pos + next];
-
+        if (!std.mem.startsWith(u8, suffix, "\r\n")) return error.TruncatedBody;
+        pos += 2;
+        const match = findDelimiter(body[pos..], delimiter, true) orelse
+            return error.TruncatedBody;
+        const part_raw = body[pos .. pos + match.at];
         const header_end = std.mem.indexOf(u8, part_raw, "\r\n\r\n") orelse
             return error.TruncatedBody;
-        const headers_block = part_raw[0..header_end];
-        var data = part_raw[header_end + 4 ..];
-        if (std.mem.endsWith(u8, data, "\r\n")) {
-            data = data[0 .. data.len - 2];
-        }
-
-        var part = Part{ .data = data };
-        var hlines = std.mem.splitSequence(u8, headers_block, "\r\n");
-        while (hlines.next()) |hline| {
-            const colon = std.mem.indexOfScalar(u8, hline, ':') orelse continue;
-            const hname = std.mem.trim(u8, hline[0..colon], " \t");
-            const hval = std.mem.trim(u8, hline[colon + 1 ..], " \t");
-            if (std.ascii.eqlIgnoreCase(hname, "content-disposition")) {
-                part.name = extractParam(hval, "name") orelse "";
-                part.filename = extractParam(hval, "filename") orelse "";
-            } else if (std.ascii.eqlIgnoreCase(hname, "content-type")) {
-                part.content_type = hval;
-            }
-        }
-        if (count >= out.len) {
-            return error.TooManyParts;
-        }
+        var part = try parsePartHeaders(part_raw[0..header_end]);
+        part.data = part_raw[header_end + 4 ..];
+        if (count >= out.len) return error.TooManyParts;
         out[count] = part;
         count += 1;
-
-        pos += next + delim.len;
-        if (pos + 2 > body.len) {
-            return error.TruncatedBody;
-        }
-        if (body[pos] == '-' and body[pos + 1] == '-') {
-            pos += 2;
-            if (pos != body.len and
-                (pos + 2 != body.len or
-                    !std.mem.eql(u8, body[pos..], "\r\n")))
-            {
-                return error.TruncatedBody;
-            }
-            closed = true;
-            break;
-        }
-        if (body[pos] != '\r' or body[pos + 1] != '\n') {
-            return error.TruncatedBody;
-        }
-        pos += 2;
+        pos += match.at + delimiter.len;
     }
-    if (!closed) {
-        return error.TruncatedBody;
-    }
-    return count;
 }
 
 test "parse rejects a body without a closing multipart delimiter" {
@@ -383,26 +362,133 @@ test "parse rejects data after the terminal multipart delimiter" {
     try std.testing.expectError(error.TruncatedBody, parse(body, "BOUND", &parts));
 }
 
-fn extractParam(header_val: []const u8, param: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < header_val.len) {
-        if (i + param.len < header_val.len and
-            std.ascii.eqlIgnoreCase(header_val[i .. i + param.len], param) and
-            header_val[i + param.len] == '=')
-        {
-            var val = header_val[i + param.len + 1 ..];
-            if (val.len > 0 and val[0] == '"') {
-                val = val[1..];
-                const end = std.mem.indexOfScalar(u8, val, '"') orelse val.len;
-                return val[0..end];
-            }
-
-            const end = std.mem.indexOfAny(u8, val, " \t;") orelse val.len;
-            return val[0..end];
+/// Parameter names are tokens, compared case-insensitively. Values borrow the
+/// header; quoted-pair escapes remain encoded because this API does not allocate.
+fn extractParam(header_val: []const u8, param: []const u8) ParseError!?[]const u8 {
+    var cursor = std.mem.indexOfScalar(u8, header_val, ';') orelse return null;
+    var found: ?[]const u8 = null;
+    while (cursor < header_val.len) {
+        cursor += 1;
+        while (cursor < header_val.len and (header_val[cursor] == ' ' or
+            header_val[cursor] == '\t')) : (cursor += 1)
+        {}
+        const name_start = cursor;
+        while (cursor < header_val.len and isToken(header_val[cursor])) : (cursor += 1) {}
+        const name = header_val[name_start..cursor];
+        while (cursor < header_val.len and (header_val[cursor] == ' ' or
+            header_val[cursor] == '\t')) : (cursor += 1)
+        {}
+        if (name.len == 0 or cursor == header_val.len or header_val[cursor] != '=') {
+            return error.InvalidParameter;
         }
-        i += 1;
+        cursor += 1;
+        while (cursor < header_val.len and (header_val[cursor] == ' ' or
+            header_val[cursor] == '\t')) : (cursor += 1)
+        {}
+        if (cursor == header_val.len) return error.InvalidParameter;
+        var value: []const u8 = undefined;
+        if (header_val[cursor] == '"') {
+            cursor += 1;
+            const start = cursor;
+            while (cursor < header_val.len and header_val[cursor] != '"') : (cursor += 1) {
+                if (header_val[cursor] == '\\') {
+                    cursor += 1;
+                    if (cursor == header_val.len) return error.InvalidParameter;
+                }
+                if (header_val[cursor] < 0x20 or header_val[cursor] == 0x7f) {
+                    return error.InvalidParameter;
+                }
+            }
+            if (cursor == header_val.len) return error.InvalidParameter;
+            value = header_val[start..cursor];
+            cursor += 1;
+        } else {
+            const start = cursor;
+            while (cursor < header_val.len and isToken(header_val[cursor])) : (cursor += 1) {}
+            if (start == cursor) return error.InvalidParameter;
+            value = header_val[start..cursor];
+        }
+        while (cursor < header_val.len and (header_val[cursor] == ' ' or
+            header_val[cursor] == '\t')) : (cursor += 1)
+        {}
+        if (cursor < header_val.len and header_val[cursor] != ';') {
+            return error.InvalidParameter;
+        }
+        if (std.ascii.eqlIgnoreCase(name, param)) {
+            if (found != null) return error.InvalidParameter;
+            found = value;
+        }
     }
-    return null;
+    return found;
+}
+
+fn isToken(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or
+        std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", byte) != null;
+}
+
+test "multipart validates boundary limits and preserves buffered preambles" {
+    const boundary: [127]u8 = @splat('x');
+    var parts: [1]Part = undefined;
+    try std.testing.expectError(error.InvalidBoundary, parse("", &boundary, &parts));
+    try std.testing.expectError(error.InvalidBoundary, StreamParser.init(std.testing.allocator, &boundary));
+    var parser = try StreamParser.init(std.testing.allocator, boundary[0..126]);
+    parser.deinit();
+    const body = "preamble--BOUNDignored\r\n--BOUND\r\n" ++
+        "Content-Disposition: form-data; name=field\r\n\r\n" ++
+        "value\r\n--BOUND--\r\n";
+    try std.testing.expectEqual(@as(usize, 1), try parse(body, "BOUND", &parts));
+    try std.testing.expectEqualStrings("value", parts[0].data);
+}
+
+test "multipart parameters use complete tokens and validate quoted syntax" {
+    try std.testing.expectEqualStrings("BOUND", extractBoundary("multipart/form-data; Boundary = \"BOUND\"").?);
+    try std.testing.expect(extractBoundary("multipart/form-data; x-boundary=BOUND") == null);
+    try std.testing.expect(extractBoundary("multipart/form-data; boundary=\"unterminated") == null);
+    try std.testing.expect(extractBoundary("multipart/form-data; boundary=BOUND; boundary=OTHER") == null);
+    try std.testing.expect(extractBoundary("multipart/form-data; boundary=\"BOUND\"garbage") == null);
+    try std.testing.expectEqualStrings("upload", (try extractParam("form-data; filename=\"avatar.png\"; NAME = \"upload\"", "name")).?);
+    try std.testing.expectEqualStrings("a;b\\\"c.txt", (try extractParam("form-data; filename=\"a;b\\\"c.txt\"; name=upload", "filename")).?);
+    try std.testing.expectError(error.InvalidParameter, extractParam("form-data; name=\"bad", "name"));
+    try std.testing.expectError(error.InvalidParameter, extractParam("form-data; name=one; NAME=two", "name"));
+}
+
+test "buffered and streaming multipart preserve boundary-like payload at every split" {
+    const data = "hello--BOUNDworld\r\n--BOUNDx\r\n--BOUND--x\r\n--BOUND-\r\ntail";
+    const body = "--BOUND\r\n" ++
+        "Content-Disposition: form-data; filename=\"avatar.png\"; NAME = \"upload\"\r\n\r\n" ++
+        data ++ "\r\n--BOUND--\r\n";
+    var parts: [2]Part = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try parse(body, "BOUND", &parts));
+    try std.testing.expectEqualStrings("upload", parts[0].name);
+    try std.testing.expectEqualStrings("avatar.png", parts[0].filename);
+    try std.testing.expectEqualStrings(data, parts[0].data);
+
+    for (0..body.len + 1) |split| {
+        var parser = try StreamParser.init(std.testing.allocator, "BOUND");
+        defer parser.deinit();
+        var collector: StreamCollector = .{
+            .expected_part = .{ .name = "upload", .filename = "avatar.png" },
+        };
+        defer collector.bytes.deinit(std.testing.allocator);
+        try parser.feed(body[0..split], false, &collector, StreamCollector.handle);
+        try parser.feed(body[split..], true, &collector, StreamCollector.handle);
+        try std.testing.expect(collector.completed);
+        try std.testing.expectEqual(@as(usize, 1), collector.part_count);
+        try std.testing.expectEqualStrings(data, collector.bytes.items);
+    }
+}
+
+test "buffered and streaming multipart reject malformed disposition parameters" {
+    const body = "--BOUND\r\nContent-Disposition: form-data; name=\"broken\r\n\r\nvalue\r\n--BOUND--\r\n";
+    var parts: [2]Part = undefined;
+    try std.testing.expectError(error.InvalidParameter, parse(body, "BOUND", &parts));
+    var parser = try StreamParser.init(std.testing.allocator, "BOUND");
+    defer parser.deinit();
+    var collector = StreamCollector{};
+    defer collector.bytes.deinit(std.testing.allocator);
+    try std.testing.expectError(error.InvalidParameter, parser.feed(body, true, &collector, StreamCollector.handle));
+    try std.testing.expectEqual(@as(usize, 0), collector.part_count);
 }
 
 test "extractBoundary reads the boundary parameter" {

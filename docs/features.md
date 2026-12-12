@@ -51,8 +51,11 @@ multi-owner. Resource tables, operations and completion storage are bounded at i
 ## Evidence and performance
 
 `zig build check test http-smoke-server -Doptimize=ReleaseSafe` builds the framework,
-examples, generation tools and negative template fixtures. Run the resulting protocol
-server with `tests/http/smoke.py` for the real socket regression suite. Standalone core
+examples, template generator and negative template fixtures. It also runs the embedded
+asset generator and compiles its consumer; `test` verifies generated paths, file bytes and
+read-only access. The normal CI additionally builds and runs `examples/io/embed` through
+the public `embed()` build helper. Run the resulting protocol server with
+`tests/http/smoke.py` for the real socket regression suite. Standalone core
 unit/native tests run from `io-core/` with `zig build test -Doptimize=ReleaseSafe`.
 The normal GitHub CI runs these checks on Linux, Windows and macOS. FreeBSD requires
 separate runtime validation. The parser has fuzz entry points; a normal unit-test run

@@ -5,9 +5,6 @@ const builtin = @import("builtin");
 
 pub const sync = @import("sync.zig");
 pub const pipe = @import("pipe.zig");
-pub const process = @import("process.zig");
-pub const fs = @import("fs.zig");
-pub const socket_options = @import("socket_options.zig");
 
 pub const Timespec = posix_abi.Timespec;
 pub const getpagesize = posix_abi.getpagesize;
@@ -93,20 +90,6 @@ pub fn threadId() u64 {
     return pthread_self();
 }
 
-pub const ClockState = struct {
-    pub fn init() ClockState {
-        return .{};
-    }
-
-    pub fn now(_: *const ClockState) u64 {
-        return @This().sample();
-    }
-
-    fn sample() u64 {
-        return @import("system.zig").now();
-    }
-};
-
 pub fn cpuCount() @import("../../error.zig").Error!u32 {
     switch (builtin.os.tag) {
         .linux => {
@@ -142,5 +125,3 @@ pub fn cpuCount() @import("../../error.zig").Error!u32 {
         else => return error.BackendUnavailable,
     }
 }
-
-pub const resolve = @import("resolve.zig").resolve;

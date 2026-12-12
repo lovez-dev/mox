@@ -535,6 +535,27 @@ def large_file_and_streams(port: int, static_data: bytes) -> None:
         wire.eof()
 
 
+def delayed_sse_half_close(port: int) -> None:
+    for half_close in ("none", "before-headers", "after-headers"):
+        with Wire(port) as wire:
+            wire.send(request("GET", "/events-delayed", close=True))
+            if half_close == "before-headers":
+                wire.socket.shutdown(socket.SHUT_WR)
+            status, headers = wire.head()
+            require(status == 200, f"delayed SSE status: {status}")
+            require(headers.get(b"transfer-encoding") == b"chunked", "SSE must be chunked")
+            if half_close == "after-headers":
+                wire.socket.shutdown(socket.SHUT_WR)
+            length = int(wire.line(), 16)
+            require(
+                wire.take(length) == b"event: delayed\r\ndata: after half-close\r\n\r\n",
+                f"delayed SSE event missing after {half_close}",
+            )
+            require(wire.take(2) == b"\r\n", "invalid SSE chunk terminator")
+            require(wire.line() == b"0" and wire.line() == b"", "missing final SSE chunk")
+            wire.eof()
+
+
 def send_frame(wire: Wire, opcode: int, payload: bytes, *, final: bool = True) -> None:
     mask = b"\x12\x34\x56\x78"
     first = (0x80 if final else 0) | opcode
@@ -580,6 +601,35 @@ def websocket(port: int, path: str, *, worker: bool) -> None:
         require(opcode == 8, "missing WebSocket close response")
         require(close_payload[:2] == struct.pack("!H", 1000), "unexpected WebSocket close code")
         wire.eof()
+
+
+def websocket_invalid_close(port: int) -> None:
+    def close_count() -> int:
+        with Wire(port) as probe:
+            probe.send(request("GET", "/ws-closes", close=True))
+            status, _, body = probe.response()
+            require(status == 200, "WebSocket callback counter unavailable")
+            probe.eof()
+            return int(body)
+
+    before = close_count()
+    with Wire(port) as wire:
+        key = base64.b64encode(b"mox-smoke-key123")
+        wire.send(
+            b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+            b"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+            b"Sec-WebSocket-Key: " + key + b"\r\n\r\n"
+        )
+        status, _ = wire.head()
+        require(status == 101, "invalid-close WebSocket upgrade failed")
+        # First unmask yields illegal 745; a second unmask would turn it into 1000.
+        wire.send(bytes.fromhex("88 82 01 01 00 00 03 e8"))
+        require(wire.frame() == (8, struct.pack("!H", 1002)), "missing protocol-error Close")
+        require(close_count() == before, "invalid Close was delivered as a valid callback")
+        # A new valid peer acknowledgement may notify once and finish the handshake.
+        send_frame(wire, 8, struct.pack("!H", 1000))
+        wire.eof()
+    require(close_count() == before + 1, "valid Close acknowledgement was not delivered once")
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -714,6 +764,8 @@ def run(executable: Path, *, synchronous: bool = False) -> None:
                             lambda: large_file_and_streams(port, static_data),
                         ),
                         ("bounded mixed pipeline and error boundaries", lambda: mixed_pipeline(port)),
+                        ("delayed SSE after client write half-close", lambda: delayed_sse_half_close(port)),
+                        ("invalid WebSocket Close and valid acknowledgement", lambda: websocket_invalid_close(port)),
                         ("WebSocket echo and close", lambda: websocket(port, "/ws", worker=False)),
                         ("worker WebSocket echo", lambda: websocket(port, "/ws-worker", worker=True)),
                         ("HTTP upstream proxy", lambda: proxy(port)),

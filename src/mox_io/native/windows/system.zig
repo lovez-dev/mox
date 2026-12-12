@@ -4,9 +4,6 @@ const win_abi = @import("abi.zig");
 
 pub const sync = @import("sync.zig");
 pub const pipe = @import("pipe.zig");
-pub const process = @import("process.zig");
-pub const fs = @import("fs.zig");
-pub const socket_options = @import("socket_options.zig");
 
 pub const Handle = win_abi.Handle;
 pub const invalid_handle = win_abi.invalid_handle;
@@ -97,29 +94,6 @@ pub fn threadId() u64 {
     return GetCurrentThreadId();
 }
 
-/// Windows caches the counter frequency once per Loop.
-pub const ClockState = struct {
-    frequency: u64,
-
-    pub fn init() ClockState {
-        var frequency: i64 = 0;
-        if (QueryPerformanceFrequency(&frequency) == 0 or frequency <= 0) {
-            @panic("performance counter unavailable");
-        }
-        return .{ .frequency = @intCast(frequency) };
-    }
-
-    pub fn now(self: *const ClockState) u64 {
-        var counter: i64 = 0;
-        if (QueryPerformanceCounter(&counter) == 0) {
-            @panic("performance counter unavailable");
-        }
-        const ticks: u64 = @intCast(counter);
-        return (ticks / self.frequency) * 1_000_000_000 +
-            (ticks % self.frequency) * 1_000_000_000 / self.frequency;
-    }
-};
-
 pub fn cpuCount() @import("../../error.zig").Error!u32 {
     const active = win_abi.GetActiveProcessorCount(0xffff);
     if (active == 0) {
@@ -138,5 +112,3 @@ pub fn cpuCount() @import("../../error.zig").Error!u32 {
     }
     return active;
 }
-
-pub const resolve = @import("resolve.zig").resolve;
