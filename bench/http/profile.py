@@ -120,6 +120,8 @@ def collect(perf: str, binary: Path, loadgen: Path, directory: Path, result: dic
         ]
         result["record_command"] = args
         process = None
+        recording_complete = False
+        sigint_sent = False
         with (directory / "perf-record.stderr.log").open("w") as log:
             try:
                 process = subprocess.Popen(
@@ -143,6 +145,7 @@ def collect(perf: str, binary: Path, loadgen: Path, directory: Path, result: dic
                 result["control_acknowledgements"]["disable"] = control_recording(
                     process, control_write, ack_read, "disable"
                 ).hex()
+                recording_complete = True
             finally:
                 try:
                     if process is not None:
@@ -153,6 +156,9 @@ def collect(perf: str, binary: Path, loadgen: Path, directory: Path, result: dic
                                 process.send_signal(signal.SIGINT)
                             except ProcessLookupError:
                                 pass
+                            else:
+                                # Popen may detect an exit during send_signal and skip delivery.
+                                sigint_sent = process.returncode is None
                         try:
                             result["record_exit_code"] = process.wait(timeout=10)
                         except subprocess.TimeoutExpired:
@@ -162,7 +168,13 @@ def collect(perf: str, binary: Path, loadgen: Path, directory: Path, result: dic
                 finally:
                     for descriptor in (control_read, control_write, ack_read, ack_write):
                         os.close(descriptor)
-        if result["record_exit_code"] != 0:
+        # perf may retain SIGINT as its exit status after flushing a valid recording.
+        # Only our stop of a live, acknowledged recorder can explain that status.
+        expected_interrupt = recording_complete and sigint_sent
+        result["record_sigint_sent"] = sigint_sent
+        if result["record_exit_code"] != 0 and not (
+            expected_interrupt and result["record_exit_code"] == -signal.SIGINT
+        ):
             raise RuntimeError(f"perf record failed: {result['record_exit_code']}")
 
     report = benchmark.command([
@@ -176,7 +188,10 @@ def collect(perf: str, binary: Path, loadgen: Path, directory: Path, result: dic
     (directory / "perf-report.stderr.log").write_text(report["stderr"])
     result["report_command"] = report["command"]
     result["report_exit_code"] = report["exit_code"]
-    samples = re.search(r"(?m)^# Samples:\s+([0-9.,]+)", report["stdout"])
+    samples = re.search(
+        r"(?m)^# Samples:\s+([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)[KMG]?\s+of event\b",
+        report["stdout"],
+    )
     if (
         report["exit_code"] != 0
         or samples is None

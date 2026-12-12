@@ -7,7 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 SPEC = importlib.util.spec_from_file_location(
     "http_cpu_profile", Path(__file__).with_name("profile.py")
@@ -178,7 +178,7 @@ class ProfileTests(unittest.TestCase):
             server_context = Mock()
             server_context.__enter__ = Mock(return_value=Mock(pid=4321))
             server_context.__exit__ = Mock(return_value=False)
-            recorder = Mock()
+            recorder = Mock(returncode=None)
             recorder.poll.return_value = None
             recorder.wait.return_value = 0
             with (
@@ -207,7 +207,7 @@ class ProfileTests(unittest.TestCase):
                 descriptors = []
                 pipe = os.pipe
                 events = []
-                recorder = Mock()
+                recorder = Mock(returncode=None)
                 recorder.poll.return_value = None
 
                 def open_pipe():
@@ -284,7 +284,7 @@ class ProfileTests(unittest.TestCase):
             with self.subTest(report_text=report_text), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
                 server = Mock(pid=4321)
-                recorder = Mock()
+                recorder = Mock(returncode=None)
                 recorder.poll.return_value = None
                 recorder.wait.return_value = 0
                 result = {}
@@ -321,6 +321,132 @@ class ProfileTests(unittest.TestCase):
                 self.assertTrue((directory / "perf-report.txt").exists())
                 self.assertFalse((directory / "samples.jsonl").exists())
                 self.assertFalse((directory / "gate.json").exists())
+
+
+@contextlib.contextmanager
+def mocked_collection(directory, recorder, report, *, load=None, acknowledge=None):
+    """Replace external processes and traffic while retaining collection validation."""
+    with (
+        patch.object(PROFILE.benchmark, "cpu_layout", return_value=(2, [3], [])),
+        patch.object(PROFILE.os, "sched_setaffinity", create=True),
+        patch.object(
+            PROFILE.benchmark, "server",
+            return_value=contextlib.nullcontext(Mock(pid=4321)),
+        ),
+        patch.object(
+            PROFILE.benchmark, "load", side_effect=[valid_load(2), load or valid_load()]
+        ),
+        patch.object(PROFILE, "verify_target", return_value={}),
+        patch.object(PROFILE.subprocess, "Popen", return_value=recorder),
+        patch.object(
+            PROFILE, "control_recording", return_value=b"ack\n", side_effect=acknowledge
+        ),
+        patch.object(PROFILE.benchmark, "command", return_value=report) as command,
+    ):
+        yield command
+
+
+class RecorderExitTests(unittest.TestCase):
+    def test_exit_status_and_parseable_nonempty_report_are_both_required(self):
+        valid_report = "# Samples: 1,990 of event 'cpu-clock'\n"
+        cases = [
+            ("clean", 0, True, None, 0, valid_report, None),
+            ("clean_without_signal", 0, False, None, 0, valid_report, None),
+            ("exit_during_send", -PROFILE.signal.SIGINT, True, None, 0, valid_report, "record"),
+            ("intentional_sigint", -PROFILE.signal.SIGINT, True, None, 0, valid_report, None),
+            ("scaled_samples", -PROFILE.signal.SIGINT, True, None, 0,
+             "# Samples: 1.99K of event 'cpu-clock'\n", None),
+            ("foreign_sigint", -PROFILE.signal.SIGINT, False, None, 0, valid_report, "record"),
+            ("lost_signal_race", -PROFILE.signal.SIGINT, True, ProcessLookupError(),
+             0, valid_report, "record"),
+            ("other_signal", -PROFILE.signal.SIGTERM, True, None, 0, valid_report, "record"),
+            ("nonzero", 1, True, None, 0, valid_report, "record"),
+            ("shell_sigint", 130, True, None, 0, valid_report, "record"),
+            ("report_failed", -PROFILE.signal.SIGINT, True, None, 1, valid_report, "report"),
+            ("report_empty", -PROFILE.signal.SIGINT, True, None, 0, "", "report"),
+            ("no_samples", -PROFILE.signal.SIGINT, True, None, 0,
+             "# Samples: 0 of event 'cpu-clock'\n", "report"),
+            ("malformed_count", -PROFILE.signal.SIGINT, True, None, 0,
+             "# Samples: 1..9 of event 'cpu-clock'\n", "report"),
+            ("malformed_grouping", -PROFILE.signal.SIGINT, True, None, 0,
+             "# Samples: 1,99 of event 'cpu-clock'\n", "report"),
+            ("malformed_suffix", -PROFILE.signal.SIGINT, True, None, 0,
+             "# Samples: 1990garbage\n", "report"),
+        ]
+        for name, status, live, signal_error, report_status, report_text, failure in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                recorder = Mock(returncode=None)
+                recorder.poll.return_value = None if live else status
+                recorder.send_signal.side_effect = signal_error
+                if name == "exit_during_send":
+                    def exit_during_send(_):
+                        recorder.returncode = status
+
+                    recorder.send_signal.side_effect = exit_during_send
+                recorder.wait.return_value = status
+                report = {
+                    "exit_code": report_status, "stdout": report_text, "stderr": "",
+                    "command": ["perf", "report"],
+                }
+                result = {}
+                with mocked_collection(directory, recorder, report) as command:
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, f"perf {failure} failed"):
+                            PROFILE.collect("perf", Path("mox"), Path("loadgen"), directory, result)
+                    else:
+                        PROFILE.collect("perf", Path("mox"), Path("loadgen"), directory, result)
+                self.assertEqual(result["record_exit_code"], status)
+                self.assertEqual(
+                    result["record_sigint_sent"],
+                    live and signal_error is None and name != "exit_during_send",
+                )
+                if live:
+                    recorder.send_signal.assert_called_once_with(PROFILE.signal.SIGINT)
+                else:
+                    recorder.send_signal.assert_not_called()
+                if failure == "record":
+                    command.assert_not_called()
+                else:
+                    command.assert_called_once()
+                    self.assertEqual((directory / "perf-report.txt").read_text(), report_text)
+
+    def test_sigint_does_not_mask_invalid_traffic_disable_failure_or_flush_timeout(self):
+        for stage in ("traffic", "disable", "timeout"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
+                recorder = Mock(returncode=None)
+                recorder.poll.return_value = None
+                recorder.wait.return_value = -PROFILE.signal.SIGINT
+                if stage == "timeout":
+                    recorder.wait.side_effect = [
+                        PROFILE.subprocess.TimeoutExpired("perf", 10), -9,
+                    ]
+
+                def acknowledge(process, control_fd, ack_fd, action):
+                    if stage == "disable" and action == "disable":
+                        raise RuntimeError("perf did not acknowledge disable")
+                    return b"ack\n"
+
+                load = {**valid_load(), "errors": int(stage == "traffic")}
+                expected_error = {
+                    "traffic": "response/duration validation",
+                    "disable": "did not acknowledge disable",
+                    "timeout": "failed to flush",
+                }[stage]
+                with (
+                    mocked_collection(
+                        Path(temporary), recorder, {}, load=load, acknowledge=acknowledge
+                    ) as command,
+                    self.assertRaisesRegex(RuntimeError, expected_error),
+                ):
+                    PROFILE.collect("perf", Path("mox"), Path("loadgen"), Path(temporary), {})
+                recorder.send_signal.assert_called_once_with(PROFILE.signal.SIGINT)
+                command.assert_not_called()
+                if stage == "timeout":
+                    recorder.kill.assert_called_once()
+                    self.assertEqual(
+                        recorder.wait.call_args_list, [call(timeout=10), call(timeout=5)]
+                    )
 
 
 if __name__ == "__main__":
