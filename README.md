@@ -49,6 +49,9 @@ Windows, and kqueue on macOS/FreeBSD. The HTTP transport adapter uses its `IoRun
 for accept, active connections, reads, writes and deadlines. A bounded executor handles
 blocking application callbacks and disk work. Complete sends track partial writes, and
 connection teardown waits for operations to retire before releasing their buffers.
+Linux requires kernel 5.19 or newer with io_uring enabled and permitted by host policy;
+RECV uses `IORING_RECVSEND_POLL_FIRST`. Initialization and operation errors are surfaced
+without selecting an alternate backend.
 Already-buffered HTTP/1.1 requests can share a bounded response batch (at most 16 requests
 and 64 KiB). Responses retain wire order; streams, files and protocol upgrades flush preceding
 ordinary responses before continuing. In-flight limits and absolute deadlines still apply.

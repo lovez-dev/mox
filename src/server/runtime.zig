@@ -339,6 +339,7 @@ const Server = struct {
         }
 
         fn compactInput(c: *Connection) void {
+            std.debug.assert(!c.request_state.borrowed_head);
             const remaining = c.input();
             std.mem.copyForwards(u8, c.transport.input.items[0..remaining.len], remaining);
             c.transport.input.items.len = remaining.len;
@@ -515,12 +516,36 @@ const Server = struct {
                 },
                 .request => |req| {
                     const head_len = req.head.len + 4;
-                    const copy = try c.request_state.arena.allocator().dupe(
-                        u8,
-                        c.input()[0..head_len],
+                    // Only complete, non-streaming loop handlers borrow input. Upload and
+                    // worker callbacks retain the stable-head path before any mutation.
+                    const matched_entry = c.server.router.matchEntry(
+                        req.method,
+                        req.path,
+                        &c.request_state.params,
                     );
-                    c.request_state.request = http.rebaseHead(req, c.input(), copy);
-                    c.removeInput(head_len);
+                    const borrow = req.body_complete and !req.chunked and
+                        !c.server.config.blocking_handlers and
+                        (matched_entry == null or (matched_entry.?.on_body == null and
+                            matched_entry.?.before_body == null));
+                    if (borrow) {
+                        c.request_state.request = req;
+                        c.request_state.borrowed_head = true;
+                        c.request_state.consumed = req.consumed;
+                        c.request_state.entry = matched_entry;
+                    } else {
+                        const copy = try c.request_state.arena.allocator().dupe(
+                            u8,
+                            c.input()[0..head_len],
+                        );
+                        c.request_state.request = http.rebaseHead(req, c.input(), copy);
+                        c.removeInput(head_len);
+                        c.request_state.params = .{};
+                        c.request_state.entry = c.server.router.matchEntry(
+                            req.method,
+                            c.request_state.request.?.path,
+                            &c.request_state.params,
+                        );
+                    }
                     c.request_state.keep_alive = req.keep_alive;
                     if (c.needsRequestObservation() and !c.request_state.observation.active) {
                         c.request_state.observation.start(
@@ -541,11 +566,6 @@ const Server = struct {
                         return false;
                     }
                     c.request_state.admitted = true;
-                    c.request_state.entry = c.server.router.matchEntry(
-                        req.method,
-                        c.request_state.request.?.path,
-                        &c.request_state.params,
-                    );
                     if (c.request_state.entry) |entry| {
                         c.request_state.observation.identify(req.method, entry.path);
                         if (entry.before_body) |callback| {
@@ -577,6 +597,7 @@ const Server = struct {
         }
 
         fn readBody(c: *Connection) !bool {
+            if (c.request_state.borrowed_head) return true;
             const req = &c.request_state.request.?;
             if (c.request_state.body_initialized) {
                 if (c.request_state.body_stream_complete) return true;
@@ -716,6 +737,9 @@ const Server = struct {
         }
 
         fn dispatch(c: *Connection, result: Dispatch) !void {
+            if (result == .response) c.request_state.response = result.response;
+            try c.pinInput();
+
             if (c.batch.len != 0) {
                 c.deferred_dispatch = result;
                 if (result == .response) c.request_state.response = result.response;
@@ -725,6 +749,22 @@ const Server = struct {
                 .response => |response| try c.respond(response),
                 .proxy => |proxy_options| try c.startProxy(proxy_options),
             }
+        }
+
+        /// Preserve every alias returned by a handler, including stream state and response
+        /// headers/body. Rebase alone cannot discover those slices. The remaining pipeline
+        /// is copied transactionally before detaching the original allocation.
+        fn pinInput(c: *Connection) std.mem.Allocator.Error!void {
+            if (!c.request_state.borrowed_head) return;
+            std.debug.assert(c.request_state.pinned_input.capacity == 0);
+            var remaining: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer remaining.deinit(c.allocator());
+            try remaining.appendSlice(c.allocator(), c.input()[c.request_state.consumed..]);
+            c.request_state.pinned_input = c.transport.input;
+            c.transport.input = remaining;
+            c.transport.input_offset = 0;
+            c.request_state.consumed = 0;
+            c.request_state.borrowed_head = false;
         }
 
         fn callHandler(c: *Connection) !Dispatch {
@@ -826,21 +866,52 @@ const Server = struct {
                 return false;
             const head_only = c.request_state.request.?.method == .HEAD or
                 !http.bodyAllowed(response.status);
-            const header_bytes = try http.serialize(.{
+            const body = if (head_only) "" else response.body;
+            const output_start = c.transport.output.items.len;
+            const remaining = state.ResponseBatch.max_bytes - output_start;
+            const head: http.Response = .{
                 .status = response.status,
                 .content_type = response.content_type,
                 .headers = response.headers,
                 .body_length = response.body.len,
                 .chunked = false,
-            }, c.request_state.keep_alive and !c.server.draining, true, &c.transport.response_buffer);
-            const body = if (head_only) "" else response.body;
-            const remaining = state.ResponseBatch.max_bytes - c.transport.output.items.len;
-            if (header_bytes.len > remaining or body.len > remaining - header_bytes.len)
-                return false;
-
-            const output_start = c.transport.output.items.len;
+            };
+            const keep_alive = c.request_state.keep_alive and !c.server.draining;
+            // Serialize into uncommitted output capacity. Errors and batch fallback leave
+            // the visible prefix unchanged, including when serialization partially writes.
             errdefer c.transport.output.items.len = output_start;
-            try c.transport.output.appendSlice(c.allocator(), header_bytes);
+            var header_len: usize = 0;
+            var tail_capacity = @min(remaining, @as(usize, 256));
+            while (true) {
+                try c.transport.output.ensureTotalCapacity(
+                    c.allocator(),
+                    output_start + tail_capacity,
+                );
+                const tail_end = @min(c.transport.output.capacity, state.ResponseBatch.max_bytes);
+                const tail = c.transport.output.allocatedSlice()[output_start..tail_end];
+                const bytes = http.serialize(head, keep_alive, true, tail) catch |err| switch (err) {
+                    error.InvalidHeader => return err,
+                    error.NoSpaceLeft => {
+                        if (tail.len == remaining) {
+                            // Preserve the serializer error for a head larger than the global
+                            // bound; a valid head that only exceeds this batch is deferred.
+                            _ = try http.serialize(
+                                head,
+                                keep_alive,
+                                true,
+                                &c.transport.response_buffer,
+                            );
+                            return false;
+                        }
+                        tail_capacity = @min(remaining, @max(tail.len * 2, 256));
+                        continue;
+                    },
+                };
+                header_len = bytes.len;
+                break;
+            }
+            if (body.len > remaining - header_len) return false;
+            c.transport.output.items.len = output_start + header_len;
             try c.transport.output.appendSlice(c.allocator(), body);
             _ = c.recordHandlerFailure();
             c.request_state.observation.status = @intCast(@backingInt(response.status));
@@ -864,13 +935,14 @@ const Server = struct {
         }
 
         fn respond(c: *Connection, response: response_types.Response) ResponseError!void {
+            c.request_state.response = response;
+            // Keep the close hook reachable even if pipeline detachment runs out of memory.
+            try c.pinInput();
             if (c.batch.len != 0) {
-                c.request_state.response = response;
                 c.deferred_dispatch = .{ .response = response };
                 return;
             }
             _ = c.recordHandlerFailure();
-            c.request_state.response = response;
             c.request_state.observation.status = @intCast(@backingInt(response.status));
             c.mode = .response;
             if (@backingInt(response.status) < 200 and response.ws_handler == null) {
@@ -1842,7 +1914,7 @@ const Server = struct {
             if (c.worker.arena) |*arena| {
                 arena.deinit();
             }
-            c.request_state.arena.deinit();
+            c.request_state.deinit(&c.server.budget);
             c.transport.input.deinit(c.allocator());
             c.transport.output.deinit(c.allocator());
             c.transport.tx.deinit(c.allocator());
@@ -1987,7 +2059,7 @@ test "streaming uploads release wire storage and keep one deadline and lifecycle
         .transport = .{ .handle = null, .receiving = true },
         .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
     };
-    defer connection.request_state.arena.deinit();
+    defer connection.request_state.deinit(&connection.server.budget);
     defer connection.transport.input.deinit(connection.allocator());
     defer connection.finishObservation(false);
     defer connection.releaseRequest(.cancelled);
@@ -2059,7 +2131,7 @@ test "chunked body allocation failure returns 503 and size rejection returns 413
                 .request = parsed.request,
             },
         };
-        defer connection.request_state.arena.deinit();
+        defer connection.request_state.deinit(&connection.server.budget);
         defer connection.transport.input.deinit(connection.allocator());
         defer connection.transport.output.deinit(connection.allocator());
         try connection.transport.input.appendSlice(
@@ -2122,7 +2194,7 @@ test "websocket upgrade separates allocation failure and preserves the first err
                 .request = parsed.request,
             },
         };
-        defer connection.request_state.arena.deinit();
+        defer connection.request_state.deinit(&connection.server.budget);
         defer connection.transport.output.deinit(connection.allocator());
         connection.request_state.observation.start(0, null);
 
@@ -2178,7 +2250,7 @@ const ProxyDispatchTest = struct {
     }
 
     fn deinit(self: *ProxyDispatchTest) void {
-        self.connection.request_state.arena.deinit();
+        self.connection.request_state.deinit(&self.server.budget);
         self.connection.transport.output.deinit(self.connection.allocator());
         self.server.deinit();
     }
@@ -2346,7 +2418,7 @@ test "handler failures keep the original error in server observations only" {
                 .entry = scenario.entry,
             },
         };
-        defer connection.request_state.arena.deinit();
+        defer connection.request_state.deinit(&connection.server.budget);
         defer connection.transport.output.deinit(connection.allocator());
 
         const response = (try connection.callHandler()).response;
@@ -2427,7 +2499,7 @@ test "worker completion publishes callback and operation errors on the loop" {
                 .arena = if (scenario.websocket) std.heap.ArenaAllocator.init(allocator) else null,
             },
         };
-        defer connection.request_state.arena.deinit();
+        defer connection.request_state.deinit(&connection.server.budget);
         defer connection.transport.output.deinit(connection.allocator());
         defer {
             if (connection.worker.arena) |*arena| {
@@ -2525,7 +2597,7 @@ test "stream close distinguishes delivery, interruption, and server output failu
             },
         };
         server.connections.append(gpa, connection) catch |err| {
-            connection.request_state.arena.deinit();
+            connection.request_state.deinit(&connection.server.budget);
             gpa.destroy(connection);
             return err;
         };
@@ -2582,7 +2654,7 @@ test "request deadlines remain active without metrics or lifecycle callbacks" {
         .transport = .{ .handle = null },
         .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
     };
-    defer connection.request_state.arena.deinit();
+    defer connection.request_state.deinit(&connection.server.budget);
     defer connection.transport.input.deinit(connection.allocator());
     defer connection.finishObservation(false);
     try connection.transport.input.appendSlice(
@@ -2628,7 +2700,7 @@ test "request contexts and observations retain route templates without parameter
             .transport = .{ .handle = null },
             .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
         };
-        defer connection.request_state.arena.deinit();
+        defer connection.request_state.deinit(&connection.server.budget);
         defer connection.transport.input.deinit(connection.allocator());
         defer connection.finishObservation(false);
         try connection.transport.input.appendSlice(connection.allocator(), request);
@@ -2738,7 +2810,7 @@ test "bounded pipeline owns output, observation paths and admission until delive
         .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
         .batching = true,
     };
-    defer c.request_state.arena.deinit();
+    defer c.request_state.deinit(&c.server.budget);
     defer c.transport.input.deinit(c.allocator());
     defer c.transport.output.deinit(c.allocator());
     defer c.finishObservation(false);
@@ -2797,7 +2869,7 @@ test "batch byte limit defers large responses and malformed requests preserve or
         .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
         .batching = true,
     };
-    defer c.request_state.arena.deinit();
+    defer c.request_state.deinit(&c.server.budget);
     defer c.transport.input.deinit(c.allocator());
     defer c.transport.output.deinit(c.allocator());
     defer c.finishObservation(false);
@@ -2837,7 +2909,7 @@ test "batch output allocation failure rolls back bytes and cancellation aborts e
         .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
         .batching = true,
     };
-    defer c.request_state.arena.deinit();
+    defer c.request_state.deinit(&c.server.budget);
     defer c.transport.input.deinit(c.allocator());
     defer c.transport.output.deinit(c.allocator());
     defer c.finishObservation(false);
@@ -2896,7 +2968,7 @@ test "queued responses release admission before parsing the next pipelined head"
             .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
             .batching = true,
         };
-        defer c.request_state.arena.deinit();
+        defer c.request_state.deinit(&c.server.budget);
         defer c.transport.input.deinit(c.allocator());
         defer c.transport.output.deinit(c.allocator());
         defer c.finishObservation(false);
@@ -2953,7 +3025,7 @@ test "shutdown retires queued batch before reclaiming connection admission" {
             .batching = true,
         };
         server.connections.append(gpa, c) catch |err| {
-            c.request_state.arena.deinit();
+            c.request_state.deinit(&c.server.budget);
             gpa.destroy(c);
             return err;
         };
@@ -2988,6 +3060,167 @@ test "shutdown retires queued batch before reclaiming connection admission" {
         );
         try std.testing.expectEqual(@as(u64, 0), collector.active_requests.load(.monotonic));
     }
+}
+
+test "borrowed request aliases are copied before the pipeline input is reused" {
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+    });
+    defer server.deinit();
+    var c: Server.Connection = .{
+        .server = &server,
+        .transport = .{ .handle = null, .sending = true },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
+    };
+    defer c.request_state.deinit(&server.budget);
+    defer c.transport.input.deinit(c.allocator());
+    defer c.transport.output.deinit(c.allocator());
+    defer c.finishObservation(false);
+    defer c.finishBatch(false);
+    try c.transport.input.appendSlice(
+        c.allocator(),
+        "POST /first HTTP/1.1\r\nHost: original\r\nContent-Length: 4\r\n\r\nbody" ++
+            "GET /next HTTP/1.1\r\nHost: next\r\n\r\n",
+    );
+    const original = c.input().ptr;
+    try std.testing.expect(try c.readHead());
+    try std.testing.expect(try c.readBody());
+    try std.testing.expect(c.request_state.borrowed_head);
+    try std.testing.expect(c.request_state.request.?.head.ptr == original);
+    const headers = [_]response_types.Header{.{
+        .name = "x-echo",
+        .value = c.request_state.request.?.header("host").?,
+    }};
+    try std.testing.expect(try c.queueResponse(.{
+        .body = c.request_state.request.?.body,
+        .headers = &headers,
+    }));
+    c.compactInput();
+    try std.testing.expect(try c.readHead());
+    try std.testing.expectEqualStrings("/next", c.request_state.request.?.path);
+    try std.testing.expect(try c.queueResponse(.{ .body = c.request_state.request.?.target }));
+    @memset(c.transport.input.allocatedSlice(), 'z');
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        c.transport.output.items,
+        "x-echo: original\r\n\r\nbodyHTTP/1.1",
+    ) != null);
+    try std.testing.expect(std.mem.endsWith(u8, c.transport.output.items, "/next"));
+}
+
+test "detached request preserves stream aliases across input growth and shutdown" {
+    const Probe = struct {
+        bytes: []const u8,
+        closed: bool = false,
+
+        fn next(raw: *anyopaque, writer: *response_types.StreamWriter) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try writer.writeAll(self.bytes);
+            writer.finish();
+        }
+
+        fn close(raw: *anyopaque, end: response_types.Stream.End) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            std.debug.assert(end == .cancelled);
+            std.debug.assert(std.mem.eql(u8, self.bytes, "retained"));
+            self.closed = true;
+        }
+    };
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+    });
+    defer server.deinit();
+    var c: Server.Connection = .{
+        .server = &server,
+        .transport = .{ .handle = null, .sending = true },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
+    };
+    defer c.request_state.deinit(&server.budget);
+    defer c.transport.input.deinit(c.allocator());
+    defer c.finishObservation(false);
+    const first = "POST /stream HTTP/1.1\r\nHost: original\r\nContent-Length: 8\r\n\r\nretained";
+    const second = "GET /next HTTP/1.1\r\nHost: next\r\n\r\n";
+    try c.transport.input.appendSlice(c.allocator(), first ++ second);
+    try std.testing.expect(try c.readHead());
+    var probe: Probe = .{ .bytes = c.request_state.request.?.body };
+    const response: response_types.Response = .{ .stream = .{
+        .state = &probe,
+        .next = Probe.next,
+        .close = Probe.close,
+    } };
+    // Failed detachment must preserve the input and the stream close hook.
+    server.budget.limit = server.budget.used;
+    try std.testing.expectError(error.OutOfMemory, c.dispatch(.{ .response = response }));
+    try std.testing.expect(c.request_state.borrowed_head);
+    try std.testing.expectEqualStrings(first ++ second, c.input());
+    try std.testing.expect(c.request_state.response.stream != null);
+    server.budget.limit = 0;
+    try c.pinInput();
+    try std.testing.expectEqualStrings(second, c.input());
+    try c.transport.input.ensureTotalCapacity(c.allocator(), 128 * 1024);
+    @memset(c.transport.input.allocatedSlice(), 'z');
+    try std.testing.expectEqualStrings("/stream", c.request_state.request.?.path);
+    try std.testing.expectEqualStrings("original", c.request_state.request.?.header("host").?);
+    var buffer: [32]u8 = undefined;
+    var writer: response_types.StreamWriter = .{ .buffer = &buffer };
+    try response.stream.?.next(response.stream.?.state, &writer);
+    try std.testing.expectEqualStrings("retained", buffer[0..writer.len]);
+    c.close();
+    c.releaseRequest(.cancelled);
+    c.releaseRequest(.cancelled);
+    try std.testing.expect(probe.closed);
+}
+
+test "direct batch headers preserve queued bytes on validation errors and size fallback" {
+    var server: Server = undefined;
+    try server.init(.{
+        .gpa = std.testing.allocator,
+        .address = t.Address.loopback(0),
+        .routes = &.{},
+        .executor = .disabled,
+        .max_connections = 1,
+    });
+    defer server.deinit();
+    var c: Server.Connection = .{
+        .server = &server,
+        .transport = .{ .handle = null, .sending = true },
+        .request_state = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
+    };
+    defer c.request_state.deinit(&server.budget);
+    defer c.transport.input.deinit(c.allocator());
+    defer c.transport.output.deinit(c.allocator());
+    defer c.finishObservation(false);
+    try c.transport.input.appendSlice(c.allocator(), "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    try std.testing.expect(try c.readHead());
+    const prefix_len = state.ResponseBatch.max_bytes - 128;
+    try c.transport.output.resize(c.allocator(), prefix_len);
+    @memset(c.transport.output.items, 'p');
+    const field: [512]u8 = @splat('h');
+    try std.testing.expect(!try c.queueResponse(.{
+        .headers = &.{.{ .name = "x-large", .value = &field }},
+    }));
+    try std.testing.expectError(error.InvalidHeader, c.queueResponse(.{
+        .headers = &.{.{ .name = "content-length", .value = "0" }},
+    }));
+    const oversized: [state.ResponseBatch.max_bytes]u8 = @splat('h');
+    try std.testing.expectError(error.NoSpaceLeft, c.queueResponse(.{
+        .headers = &.{.{ .name = "x-large", .value = &oversized }},
+    }));
+    try std.testing.expectEqual(prefix_len, c.transport.output.items.len);
+    for (c.transport.output.items) |byte| try std.testing.expectEqual(@as(u8, 'p'), byte);
+    try std.testing.expectEqual(@as(usize, 0), c.batch.len);
+    try std.testing.expect(c.request_state.borrowed_head);
+    try std.testing.expectEqualStrings("/", c.request_state.request.?.path);
 }
 
 test "deferred stream survives batch retirement and closes once on header allocation failure" {
@@ -3030,7 +3263,7 @@ test "deferred stream survives batch retirement and closes once on header alloca
         .batching = true,
     };
     server.connections.append(gpa, c) catch |err| {
-        c.request_state.arena.deinit();
+        c.request_state.deinit(&c.server.budget);
         gpa.destroy(c);
         return err;
     };
@@ -3361,6 +3594,7 @@ test "read ahead excludes pinned requests buffered input deferred dispatch and c
     try c.transport.input.appendSlice(c.allocator(), "GET /pinned HTTP/1.1\r\nHost: x\r\n\r\n");
     try std.testing.expect(!c.canReadAhead());
     try std.testing.expect(try c.readHead());
+    try c.pinInput();
     try std.testing.expect(c.input().len == 0);
     try std.testing.expect(!c.canReadAhead());
 }

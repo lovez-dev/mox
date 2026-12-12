@@ -3,6 +3,7 @@
 pub const Sqe = extern struct {
     opcode: u8 = 0,
     flags: u8 = 0,
+    /// Linux sqe->ioprio; for RECV this carries recv/send modifier bits.
     priority: u16 = 0,
     fd: i32 = -1,
     offset: u64 = 0,
@@ -89,6 +90,10 @@ pub const op_connect: u8 = 16;
 pub const op_send: u8 = 26;
 pub const op_recv: u8 = 27;
 
+/// IORING_RECVSEND_POLL_FIRST (Linux 5.19+), in SQE ioprio, not msg_flags.
+/// Arm internal poll before receiving; readiness still permits immediate transfer.
+pub const recvsend_poll_first: u16 = 1 << 0;
+
 pub const setup_cqsize: u32 = 1 << 3;
 pub const setup_coop_taskrun: u32 = 1 << 8;
 pub const setup_taskrun_flag: u32 = 1 << 9;
@@ -108,6 +113,7 @@ pub const offset_sqes: usize = 0x10000000;
 
 comptime {
     if (@sizeOf(Sqe) != 64 or @alignOf(Sqe) != 8 or
+        @offsetOf(Sqe, "priority") != 2 or
         @offsetOf(Sqe, "fd") != 4 or @offsetOf(Sqe, "offset") != 8 or
         @offsetOf(Sqe, "address") != 16 or @offsetOf(Sqe, "length") != 24 or
         @offsetOf(Sqe, "operation_flags") != 28 or @offsetOf(Sqe, "user_data") != 32 or

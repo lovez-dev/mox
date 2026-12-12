@@ -745,11 +745,14 @@ pub const Loop = struct {
 
     fn expireWorkers(self: *Loop) void {
         if (self.worker_pending_count == 0) return;
-        const current = self.now();
+        var current: ?u64 = null;
         for (self.operations[0..self.ordinary_capacity]) |*op| {
             if (op.state == .worker and !op.canceled) {
                 if (op.request.options.deadline) |deadline| {
-                    if (deadline <= current) {
+                    // Only deadline-bearing workers need time. This scan invokes
+                    // no application callbacks, so one fresh snapshot suffices.
+                    if (current == null) current = self.now();
+                    if (deadline <= current.?) {
                         op.canceled = true;
                         op.timed_out = true;
                         self.worker_client.?.cancel(op.request.id);
@@ -1053,12 +1056,24 @@ test "adapter timeout waits for running callback retirement and keeps capacity r
     var gate: Gate = .{};
     defer gate.released.store(true, .release);
     const task: t.Work = .{ .context = &gate, .run = Gate.run };
-    _ = try loop.work(task, .{ .deadline = loop.now() + 10_000_000_000 });
+    _ = try loop.work(task, .{});
     const wait_until = loop.now() + 5_000_000_000;
     while (!gate.entered.load(.acquire)) {
         if (loop.now() >= wait_until) return error.TestTimedOut;
         @import("native/sync.zig").Thread.yield();
     }
+    const UnavailableClock = struct {
+        fn read(_: ?*anyopaque) error{ ClockUnavailable, ClockOverflow, ClockRegression }!u64 {
+            return error.ClockUnavailable;
+        }
+    };
+    // An untimed worker remains valid even when no fresh clock is available.
+    const original_clock = loop.runtime.clock;
+    loop.runtime.clock = .{ .read = UnavailableClock.read };
+    loop.expireWorkers();
+    loop.runtime.clock = original_clock;
+    try std.testing.expect(!loop.operations[0].canceled);
+
     loop.operations[0].request.options.deadline = loop.now();
     var output: [1]t.Completion = undefined;
     try std.testing.expectEqual(@as(usize, 0), try loop.poll(&output, .none));

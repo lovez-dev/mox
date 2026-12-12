@@ -240,7 +240,12 @@ pub const IoRuntime = struct {
             error.Closed => 0,
             error.Reentrant => return error.Reentrant,
         };
-        const before = try self.now();
+        // Native polling without deadlines needs no time snapshot. Task callbacks
+        // have already returned, so any newly admitted deadline gets fresh time.
+        const before = if (self.deadlines.nextDeadline() != null)
+            try self.now()
+        else
+            self.last_now_ns;
         try self.expireDeadlines(before);
         var wait = timeout_ns;
         if (tasks_run != 0 or self.ready.pendingCount() != 0 or self.lifecycle == .stopped) {
@@ -251,7 +256,13 @@ pub const IoRuntime = struct {
             wait = if (wait) |duration| @min(duration, remaining) else remaining;
         }
         _ = try self.loop.runOnce(wait);
-        try self.expireDeadlines(try self.now());
+        // Polling may have blocked. Never reuse the pre-poll time for a deadline;
+        // cancellation retries alone do not depend on a new clock reading.
+        const after = if (self.deadlines.nextDeadline() != null)
+            try self.now()
+        else
+            self.last_now_ns;
+        try self.expireDeadlines(after);
         self.finishShutdown();
     }
 
@@ -397,9 +408,11 @@ pub const IoRuntime = struct {
 
 const TestClock = struct {
     value: u64 = 0,
+    unavailable: bool = false,
 
     fn read(context: ?*anyopaque) clock_module.Error!u64 {
         const self: *TestClock = @ptrCast(@alignCast(context.?));
+        if (self.unavailable) return error.ClockUnavailable;
         return self.value;
     }
 
@@ -633,6 +646,68 @@ test "runtime task budget and reentrancy protect the native owner" {
     try std.testing.expectEqual(@as(?IoRuntime.Error, null), harness.failure);
 }
 
+test "runtime untimed polling and ready tasks do not require an available clock" {
+    if (!native.is_supported) return error.SkipZigTest;
+    const Callback = struct {
+        fn run(context: ?*anyopaque) void {
+            const ran: *bool = @ptrCast(@alignCast(context.?));
+            ran.* = true;
+        }
+    };
+    var clock: TestClock = .{};
+    var owner = try TestOwner.init(clock.clock());
+    defer owner.deinit();
+    const listener = try owner.listen();
+    _ = try owner.runtime.submitAccept(listener, .{});
+    var ran = false;
+    try owner.runtime.enqueue(.{ .callback = Callback.run, .context = &ran });
+    clock.unavailable = true;
+    defer clock.unavailable = false;
+
+    try owner.runtime.runOnce(null);
+    try std.testing.expect(ran);
+    try owner.runtime.runOnce(0);
+    try std.testing.expectEqual(@as(?native.Completion, null), try owner.runtime.takeCompleted());
+    try std.testing.expectError(error.ClockUnavailable, owner.runtime.now());
+}
+
+test "runtime deadlines admitted by tasks use fresh time after the callback" {
+    if (!native.is_supported) return error.SkipZigTest;
+    const Callback = struct {
+        runtime: *IoRuntime,
+        clock: *TestClock,
+        listener: native.Listener,
+        id: ?native.OperationId = null,
+        failure: ?IoRuntime.Error = null,
+
+        fn run(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.id = self.runtime.submitAccept(self.listener, .{ .deadline_ns = 10 }) catch |err| {
+                self.failure = err;
+                return;
+            };
+            self.clock.value = 10;
+        }
+    };
+    var clock: TestClock = .{};
+    var owner = try TestOwner.init(clock.clock());
+    defer owner.deinit();
+    var callback: Callback = .{
+        .runtime = &owner.runtime,
+        .clock = &clock,
+        .listener = try owner.listen(),
+    };
+    try owner.runtime.enqueue(.{ .callback = Callback.run, .context = &callback });
+
+    try owner.runtime.runOnce(null);
+    try std.testing.expectEqual(@as(?IoRuntime.Error, null), callback.failure);
+    try std.testing.expectEqual(@as(?u64, null), owner.runtime.deadlines.nextDeadline());
+    const completion = try owner.wait();
+    try std.testing.expectEqual(callback.id.?, completion.id);
+    try std.testing.expectEqual(error.TimedOut, completion.result.failure);
+    try owner.runtime.release(completion.id);
+}
+
 test "runtime clock regression and relative deadline overflow are explicit" {
     if (!native.is_supported) return error.SkipZigTest;
     var clock: TestClock = .{ .value = 10 };
@@ -643,6 +718,8 @@ test "runtime clock regression and relative deadline overflow are explicit" {
         error.DeadlineOverflow,
         owner.runtime.deadlineAfter(std.math.maxInt(u64)),
     );
+    const listener = try owner.listen();
+    _ = try owner.runtime.submitAccept(listener, .{ .deadline_ns = 100 });
     clock.value = 9;
     try std.testing.expectError(error.ClockRegression, owner.runtime.runOnce(0));
     clock.value = 10;

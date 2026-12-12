@@ -66,6 +66,10 @@ pub const RequestState = struct {
     body_stream_complete: bool = false,
     body_received: usize = 0,
     consumed: usize = 0,
+    /// Complete loop-owned requests borrow the original input until copying or retirement.
+    borrowed_head: bool = false,
+    /// Complex dispatches retain the original allocation, including response aliases.
+    pinned_input: std.ArrayListUnmanaged(u8) = .empty,
     chunk_decoder: http.ChunkedDecoder = .{},
     chunk_stream_decoder: http.ChunkedStreamDecoder = .{},
     admitted: bool = false,
@@ -73,9 +77,17 @@ pub const RequestState = struct {
     response: response_types.Response = .{},
     keep_alive: bool = false,
 
+    pub fn deinit(self: *RequestState, budget: *Budget) void {
+        self.pinned_input.deinit(budget.allocator());
+        self.arena.deinit();
+    }
+
     /// Keeps one request's allocations alive for the arena's retain limit; callers
     /// must first retire streams, body feeds and handler work that point into it.
     pub fn reset(self: *RequestState, budget: *Budget, retain: usize) void {
+        self.pinned_input.deinit(budget.allocator());
+        self.pinned_input = .empty;
+        self.borrowed_head = false;
         memory.resetRequestArena(&self.arena, budget, retain);
         self.request = null;
         self.entry = null;

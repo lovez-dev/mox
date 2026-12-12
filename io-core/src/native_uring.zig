@@ -6,6 +6,9 @@
 //! Socket close invalidates the public handle immediately but defers descriptor and
 //! slot reuse until all target requests retire. Except wake(), calls require one
 //! serialized owner. Join wake callers before deinit; never copy an initialized loop.
+//!
+//! Reads use IORING_RECVSEND_POLL_FIRST and require Linux 5.19 or newer. Older
+//! kernels may reject the RECV SQE with EINVAL; no alternate backend is selected.
 
 const std = @import("std");
 const instance_id = @import("instance_id.zig");
@@ -282,6 +285,9 @@ const UringLoop = if (is_supported) struct {
         errdefer self.rejectOperation(id);
         try self.ring.enqueue(.{
             .opcode = abi.op_recv,
+            // Read-ahead commonly finds an empty socket. Poll first skips the
+            // speculative recv without changing one-shot completion or ownership.
+            .priority = abi.recvsend_poll_first,
             .fd = slot.fd,
             .address = @intFromPtr(buffer.ptr),
             .length = @intCast(@min(buffer.len, std.math.maxInt(i32))),
@@ -595,6 +601,87 @@ test "uring TCP accepts connects transfers data and reports peer EOF" {
     const eof = try waitCompletion(&loop);
     try std.testing.expectEqual(ReadResult.eof, eof.result.read);
     try loop.release(eof.id);
+}
+
+test "uring poll-first reads buffered short data before EOF and preserves guard bytes" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    var loop = try Loop.init(std.testing.allocator, .{ .max_sockets = 3, .max_operations = 2 });
+    defer loop.deinit() catch unreachable;
+    const pair = try connectedPair(&loop);
+    defer loop.close(pair.listener) catch unreachable;
+    defer loop.close(pair.client) catch unreachable;
+    defer loop.close(pair.server) catch unreachable;
+
+    // Queue data and FIN before any RECV. Poll-first must observe existing
+    // readiness, drain the short payload, then report EOF on the next request.
+    const write = try loop.submitWrite(pair.client, "ready", 61);
+    const sent = try waitCompletion(&loop);
+    try std.testing.expectEqual(write, sent.id);
+    try std.testing.expectEqual(@as(usize, 5), sent.result.write);
+    try loop.release(write);
+    try tcp.shutdown(loop.sockets[pair.client.slot].fd, .send);
+
+    var guarded: [18]u8 = @splat(0xa5);
+    const read = try loop.submitRead(pair.server, guarded[1..17], 62);
+    try std.testing.expectError(error.InvalidHandle, loop.release(read));
+    const received = try waitCompletion(&loop);
+    try std.testing.expectEqual(read, received.id);
+    try std.testing.expectEqual(@as(usize, 62), received.user_data);
+    try std.testing.expectEqual(@as(usize, 5), received.result.read.bytes);
+    try std.testing.expectEqualSlices(u8, "ready", guarded[1..6]);
+    try std.testing.expectEqual(@as(u8, 0xa5), guarded[0]);
+    for (guarded[6..]) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
+    try std.testing.expectEqual(@as(?Completion, null), try loop.takeCompleted());
+    try loop.release(read);
+
+    const eof_read = try loop.submitRead(pair.server, guarded[1..17], 63);
+    const eof = try waitCompletion(&loop);
+    try std.testing.expectEqual(eof_read, eof.id);
+    try std.testing.expectEqual(ReadResult.eof, eof.result.read);
+    try loop.release(eof_read);
+    try std.testing.expectEqual(@as(u32, 0), loop.ring.outstanding());
+}
+
+test "uring poll-first cancellation retires the read before buffer reuse" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    var loop = try Loop.init(std.testing.allocator, .{ .max_sockets = 3, .max_operations = 2 });
+    defer loop.deinit() catch unreachable;
+    const pair = try connectedPair(&loop);
+    defer loop.close(pair.listener) catch unreachable;
+    defer loop.close(pair.client) catch unreachable;
+    defer loop.close(pair.server) catch unreachable;
+
+    var buffer: [16]u8 = @splat(0xa5);
+    const read = try loop.submitRead(pair.server, &buffer, 64);
+    // An empty socket must stay pending after poll is armed, retaining its buffer.
+    try std.testing.expectEqual(@as(usize, 0), try loop.runOnce(1_000_000));
+    try std.testing.expectEqual(@as(?Completion, null), try loop.takeCompleted());
+    try loop.cancel(read);
+    try std.testing.expectError(error.InvalidHandle, loop.release(read));
+    const canceled = try waitCompletion(&loop);
+    try std.testing.expectEqual(read, canceled.id);
+    try std.testing.expectEqual(Result.cancelled, canceled.result);
+    try std.testing.expectEqual(@as(u32, 0), loop.ring.outstanding());
+    for (buffer) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
+    try loop.release(read);
+
+    // Reuse only after both target and cancellation CQEs have retired. A newly
+    // arriving byte belongs to the replacement read, not the canceled request.
+    const replacement = try loop.submitRead(pair.server, &buffer, 65);
+    const write = try loop.submitWrite(pair.client, "r", 66);
+    for (0..2) |_| {
+        const completion = try waitCompletion(&loop);
+        if (std.meta.eql(completion.id, replacement)) {
+            try std.testing.expectEqual(@as(usize, 1), completion.result.read.bytes);
+            try std.testing.expectEqual(@as(u8, 'r'), buffer[0]);
+        } else {
+            try std.testing.expectEqual(write, completion.id);
+            try std.testing.expectEqual(@as(usize, 1), completion.result.write);
+        }
+        try loop.release(completion.id);
+    }
+    for (buffer[1..]) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
+    try std.testing.expectEqual(@as(u32, 0), loop.ring.outstanding());
 }
 
 test "uring full operation capacity still permits cancellation and retains delivered slots" {

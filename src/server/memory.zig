@@ -6,6 +6,8 @@ pub const Budget = struct {
     backing: std.mem.Allocator,
     limit: usize,
     used: usize = 0,
+    // Only a retention hint; admission and backing allocation stay serialized by locked.
+    published_used: std.atomic.Value(usize) = .init(0),
     locked: std.atomic.Value(bool) = .init(false),
 
     fn lock(self: *Budget) void {
@@ -26,13 +28,13 @@ pub const Budget = struct {
     }
 
     /// Keep room for live work instead of retaining idle request storage.
+    /// A fresh usage snapshot can race an in-flight allocation; the hard limit is checked
+    /// under the allocation lock regardless of this retention decision.
     pub fn isUnderPressure(self: *Budget) bool {
         if (self.limit == 0) {
             return false;
         }
-        self.lock();
-        defer self.unlock();
-        return self.used >= self.limit - self.limit / 4;
+        return self.published_used.load(.acquire) >= self.limit - self.limit / 4;
     }
 
     fn fits(self: *Budget, amount: usize) bool {
@@ -49,6 +51,7 @@ pub const Budget = struct {
         }
         const bytes = self.backing.rawAlloc(len, alignment, ra) orelse return null;
         self.used += len;
+        self.published_used.store(self.used, .release);
         return bytes;
     }
 
@@ -69,6 +72,7 @@ pub const Budget = struct {
             return false;
         }
         self.used = self.used - bytes.len + len;
+        self.published_used.store(self.used, .release);
         return true;
     }
 
@@ -87,6 +91,7 @@ pub const Budget = struct {
         }
         const result = self.backing.rawRemap(bytes, alignment, len, ra) orelse return null;
         self.used = self.used - bytes.len + len;
+        self.published_used.store(self.used, .release);
         return result;
     }
 
@@ -96,6 +101,7 @@ pub const Budget = struct {
         defer self.unlock();
         self.backing.rawFree(bytes, alignment, ra);
         self.used -= bytes.len;
+        self.published_used.store(self.used, .release);
     }
 };
 
@@ -191,9 +197,12 @@ test "budget rejects growth and restores capacity after release" {
     var budget: Budget = .{ .backing = std.testing.allocator, .limit = 32 };
     const allocator = budget.allocator();
     const bytes = try allocator.alloc(u8, 24);
+    try std.testing.expect(budget.isUnderPressure());
     try std.testing.expectError(error.OutOfMemory, allocator.alloc(u8, 9));
+    try std.testing.expect(budget.isUnderPressure());
     allocator.free(bytes);
     try std.testing.expectEqual(@as(usize, 0), budget.used);
+    try std.testing.expect(!budget.isUnderPressure());
 }
 
 test "budget resize and remap charge only committed size changes" {
@@ -202,22 +211,36 @@ test "budget resize and remap charge only committed size changes" {
     var budget: Budget = .{ .backing = fixed.allocator(), .limit = 32 };
     const allocator = budget.allocator();
     var bytes = try allocator.alloc(u8, 16);
+    try std.testing.expect(!budget.isUnderPressure());
     @memset(bytes, 0xa5);
 
     try std.testing.expect(allocator.resize(bytes, 24));
     bytes = bytes.ptr[0..24];
     try std.testing.expectEqual(@as(usize, 24), budget.used);
+    try std.testing.expect(budget.isUnderPressure());
     try std.testing.expect(!allocator.resize(bytes, 33));
     try std.testing.expect(allocator.remap(bytes, 33) == null);
     try std.testing.expectEqual(@as(usize, 24), budget.used);
+    try std.testing.expect(budget.isUnderPressure());
 
     bytes = allocator.remap(bytes, 32).?;
     try std.testing.expectEqual(@as(usize, 32), budget.used);
+    try std.testing.expect(budget.isUnderPressure());
     try std.testing.expectEqualSlices(u8, &(@as([16]u8, @splat(0xa5))), bytes[0..16]);
     bytes = allocator.remap(bytes, 8).?;
     try std.testing.expectEqual(@as(usize, 8), budget.used);
+    try std.testing.expect(!budget.isUnderPressure());
+
+    try std.testing.expect(allocator.resize(bytes, 24));
+    bytes = bytes.ptr[0..24];
+    try std.testing.expect(budget.isUnderPressure());
+    try std.testing.expect(allocator.resize(bytes, 8));
+    bytes = bytes.ptr[0..8];
+    try std.testing.expectEqual(@as(usize, 8), budget.used);
+    try std.testing.expect(!budget.isUnderPressure());
     allocator.free(bytes);
     try std.testing.expectEqual(@as(usize, 0), budget.used);
+    try std.testing.expect(!budget.isUnderPressure());
 }
 
 test "backing allocator rejection leaves budget and live data unchanged" {
@@ -227,16 +250,21 @@ test "backing allocator rejection leaves budget and live data unchanged" {
         fixed.allocator(),
         .{ .fail_index = 1, .resize_fail_index = 0 },
     );
-    var budget: Budget = .{ .backing = failing.allocator(), .limit = 64 };
+    var budget: Budget = .{ .backing = failing.allocator(), .limit = 16 };
     const allocator = budget.allocator();
     const bytes = try allocator.dupe(u8, "still valid");
+    try std.testing.expect(!budget.isUnderPressure());
     try std.testing.expectError(error.OutOfMemory, allocator.alloc(u8, 1));
+    try std.testing.expect(!budget.isUnderPressure());
     try std.testing.expect(!allocator.resize(bytes, 16));
+    try std.testing.expect(!budget.isUnderPressure());
     try std.testing.expect(allocator.remap(bytes, 16) == null);
+    try std.testing.expect(!budget.isUnderPressure());
     try std.testing.expectEqual(bytes.len, budget.used);
     try std.testing.expectEqualStrings("still valid", bytes);
     allocator.free(bytes);
     try std.testing.expectEqual(@as(usize, 0), budget.used);
+    try std.testing.expect(!budget.isUnderPressure());
 }
 
 test "unlimited budget still prevents accounting overflow before backing allocation" {
@@ -254,4 +282,70 @@ test "unlimited budget still prevents accounting overflow before backing allocat
     try std.testing.expectEqual(@as(usize, 64), budget.used);
     allocator.free(bytes);
     try std.testing.expectEqual(@as(usize, 0), budget.used);
+}
+
+test "concurrent budget admission preserves the limit and publishes pressure" {
+    const sync = @import("../mox_io/native/sync.zig");
+    const Workers = struct {
+        budget: *Budget,
+        mutex: sync.Mutex = .{},
+        condition: sync.Condition = .{},
+        arrived: usize = 0,
+        admitted: usize = 0,
+        released: bool = false,
+
+        fn run(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const allocator = self.budget.allocator();
+            const bytes = allocator.alloc(u8, 32) catch null;
+            defer if (bytes) |allocation| allocator.free(allocation);
+
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.arrived += 1;
+            if (bytes != null) self.admitted += 1;
+            self.condition.broadcast();
+            while (!self.released) self.condition.wait(&self.mutex);
+        }
+    };
+
+    // The backing allocator itself is unsynchronized; Budget must serialize it too.
+    var storage: [256]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var budget: Budget = .{ .backing = fixed.allocator(), .limit = 96 };
+    var workers: Workers = .{ .budget = &budget };
+    try workers.mutex.init();
+    defer workers.mutex.deinit();
+    try workers.condition.init();
+    defer workers.condition.deinit();
+
+    {
+        var threads: [4]sync.Thread = undefined;
+        var started: usize = 0;
+        defer {
+            workers.mutex.lock();
+            workers.released = true;
+            workers.condition.broadcast();
+            workers.mutex.unlock();
+            for (threads[0..started]) |*thread| thread.join();
+        }
+        for (&threads) |*thread| {
+            try thread.start(Workers.run, &workers);
+            started += 1;
+        }
+
+        workers.mutex.lock();
+        defer workers.mutex.unlock();
+        while (workers.arrived != threads.len) workers.condition.wait(&workers.mutex);
+        try std.testing.expectEqual(@as(usize, 3), workers.admitted);
+        try std.testing.expectEqual(budget.limit, budget.used);
+        try std.testing.expect(budget.isUnderPressure());
+        try std.testing.expectError(error.OutOfMemory, budget.allocator().alloc(u8, 1));
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), budget.used);
+    try std.testing.expect(!budget.isUnderPressure());
+    const recovered = try budget.allocator().alloc(u8, budget.limit);
+    defer budget.allocator().free(recovered);
+    try std.testing.expect(budget.isUnderPressure());
 }

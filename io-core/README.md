@@ -23,8 +23,9 @@ read-only filesystem can implement a file interface without becoming a dependenc
 `mox.native.Loop` provides bounded TCP completion loops using Linux io_uring, Windows IOCP,
 and macOS/FreeBSD kqueue. Numeric IPv4/IPv6 listeners and active connections are supported,
 with one pending accept per listener and one pending read and write per stream.
-Linux initialization requires kernel io_uring support and permission to create rings. It returns
-a specific initialization error when io_uring is unavailable; it never silently falls back to epoll.
+Linux requires kernel 5.19 or newer with io_uring enabled and permission to create rings.
+RECV uses `IORING_RECVSEND_POLL_FIRST`. Initialization errors are surfaced when rings
+are unavailable; the loop never silently falls back to epoll.
 The separate epoll implementation remains available as a low-level module.
 `submitConnect(address, user_data)` delivers `.connected: Stream` on success; failed or cancelled
 connections retain no caller-owned socket. Successful accept/connect completions transfer a stream

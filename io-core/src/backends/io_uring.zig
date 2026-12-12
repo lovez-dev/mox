@@ -302,8 +302,9 @@ fn RingWithSyscalls(comptime s: type) type {
             self.* = .{};
         }
 
-        /// Copies a single-shot NOP/ACCEPT/CONNECT/RECV/SEND/ASYNC_CANCEL. No SQE flags,
-        /// personalities, fixed buffers, priority, or auxiliary fields are accepted.
+        /// Copies a single-shot NOP/ACCEPT/CONNECT/RECV/SEND/ASYNC_CANCEL. RECV accepts
+        /// only recvsend_poll_first in priority (Linux 5.19+); all other priority,
+        /// SQE flags, personalities, fixed buffers, and auxiliary fields are rejected.
         /// Tokens must identify live requests uniquely; wake_token is reserved.
         /// ASYNC_CANCEL matches address as user_data, with operation_flags=0; it
         /// consumes its own capacity/CQE and cannot target the internal wake source.
@@ -890,7 +891,9 @@ fn powerOfTwo(value: u32) bool {
 }
 
 fn validateEntry(entry: Sqe) Error!void {
-    if (entry.flags != 0 or entry.priority != 0 or entry.buffer_index != 0 or
+    // ioprio modifiers must not enable multishot, buffer selection, or send modes.
+    const allowed_priority: u16 = if (entry.opcode == abi.op_recv) abi.recvsend_poll_first else 0;
+    if (entry.flags != 0 or entry.priority & ~allowed_priority != 0 or entry.buffer_index != 0 or
         entry.personality != 0 or entry.splice_fd != 0 or entry.address3 != 0 or
         entry.reserved != 0)
     {
@@ -917,6 +920,44 @@ fn validateEntry(entry: Sqe) Error!void {
         },
         else => return error.InvalidArgument,
     }
+}
+
+test "SQE validation permits only POLL_FIRST on one-shot RECV" {
+    try validateEntry(.{ .opcode = abi.op_recv });
+    try validateEntry(.{ .opcode = abi.op_recv, .priority = abi.recvsend_poll_first });
+
+    // Reject every other ioprio bit, including MULTISHOT and FIXED_BUF, alone
+    // and combined with POLL_FIRST. One accepted SQE must still mean one CQE.
+    for (1..16) |bit| {
+        const unsupported = @as(u16, 1) << @as(u4, @intCast(bit));
+        for ([_]u16{ unsupported, unsupported | abi.recvsend_poll_first }) |priority| {
+            try std.testing.expectError(error.InvalidArgument, validateEntry(.{
+                .opcode = abi.op_recv,
+                .priority = priority,
+            }));
+        }
+    }
+    for ([_]u8{
+        abi.op_nop,
+        abi.op_accept,
+        abi.op_connect,
+        abi.op_send,
+        abi.op_async_cancel,
+    }) |opcode| {
+        var entry: Sqe = .{ .opcode = opcode };
+        if (opcode == abi.op_connect) {
+            entry.address = 1;
+            entry.offset = 16;
+        }
+        try validateEntry(entry);
+        entry.priority = abi.recvsend_poll_first;
+        try std.testing.expectError(error.InvalidArgument, validateEntry(entry));
+    }
+    try std.testing.expectError(error.InvalidArgument, validateEntry(.{
+        .opcode = abi.op_recv,
+        .priority = abi.recvsend_poll_first,
+        .flags = 1 << 5, // IOSQE_BUFFER_SELECT remains unsupported.
+    }));
 }
 
 fn setupError(code: i32) Error {
