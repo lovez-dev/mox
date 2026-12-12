@@ -104,8 +104,11 @@ pub const sq_taskrun: u32 = 1 << 2;
 pub const feature_single_mmap: u32 = 1 << 0;
 pub const feature_nodrop: u32 = 1 << 1;
 pub const feature_ext_arg: u32 = 1 << 8;
+/// Linux 6.15+: permits ENTER_NO_IOWAIT for network completion waits.
+pub const feature_no_iowait: u32 = 1 << 17;
 pub const enter_getevents: u32 = 1 << 0;
 pub const enter_ext_arg: u32 = 1 << 3;
+pub const enter_no_iowait: u32 = 1 << 7;
 pub const register_probe: u32 = 8;
 pub const probe_op_supported: u16 = 1;
 pub const cqe_more: u32 = 1 << 1;

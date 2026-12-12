@@ -50,6 +50,16 @@ the Linux 5.19 minimum and never falls back to epoll or rebuilds a live ring.
 The default remains portable between serialized owner threads. The HTTP server's private loop
 uses the same-thread contract.
 
+Linux native TCP also defaults `Options.avoid_iowait` (`IoRuntime.Options.io.avoid_iowait`) to
+`true`, independently of `same_thread`. On Linux 6.15+ kernels advertising
+`IORING_FEAT_NO_IOWAIT`, potentially blocking `GETEVENTS` waits with `min_complete > 0` use
+`IORING_ENTER_NO_IOWAIT`. This suppresses storage I/O-wait accounting for network waits;
+it does not remove scheduling, spin, or change timeout/cancellation semantics. Zero polls,
+submission-only calls and nonblocking task-work progression never add the flag. The low-level
+ring's `Options.avoid_iowait` defaults to `false`, so mixed/storage callers opt in explicitly.
+A missing feature retains the previous wait flags and Linux 5.19 support, without retrying
+`EINVAL` or replaying submissions. No throughput or latency improvement is implied.
+
 ## Native runtime and deadlines
 
 `mox.IoRuntime` owns a native TCP loop, a deadline heap and a bounded FIFO task scheduler.

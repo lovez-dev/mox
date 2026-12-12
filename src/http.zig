@@ -607,6 +607,21 @@ fn appendUnsigned(buf: []u8, pos: *usize, value: u64) error{NoSpaceLeft}!void {
     try appendBytes(buf, pos, digits[start..]);
 }
 
+// Generate known prefixes from the existing phrases so wire text has a single source.
+fn statusPrefix(status: std.http.Status) ?[]const u8 {
+    inline for (comptime std.meta.tags(std.http.Status)) |known| {
+        if (comptime !std.mem.eql(u8, reason(known), "Unknown")) {
+            if (status == known) {
+                return comptime std.fmt.comptimePrint(
+                    "HTTP/1.1 {d} {s}\r\ncontent-type: ",
+                    .{ @backingInt(known), reason(known) },
+                );
+            }
+        }
+    }
+    return null;
+}
+
 /// Serialize `resp` into `buf`, returning the written slice.
 /// - `error.NoSpaceLeft`: the response does not fit in `buf`.
 /// - `error.InvalidHeader`: illegal field syntax, control characters, or reserved framing fields.
@@ -635,11 +650,13 @@ pub fn serialize(
         }
     }
     var pos: usize = 0;
-    try appendBytes(buf, &pos, "HTTP/1.1 ");
-    try appendUnsigned(buf, &pos, @backingInt(resp.status));
-    try appendBytes(buf, &pos, " ");
-    try appendBytes(buf, &pos, reason(resp.status));
-    try appendBytes(buf, &pos, "\r\ncontent-type: ");
+    if (statusPrefix(resp.status)) |prefix| {
+        try appendBytes(buf, &pos, prefix);
+    } else {
+        try appendBytes(buf, &pos, "HTTP/1.1 ");
+        try appendUnsigned(buf, &pos, @backingInt(resp.status));
+        try appendBytes(buf, &pos, " Unknown\r\ncontent-type: ");
+    }
     try appendBytes(buf, &pos, resp.content_type);
     try appendBytes(buf, &pos, "\r\n");
     // 205 has no payload; an explicit zero length keeps persistent connections framed.
@@ -681,6 +698,86 @@ pub fn serialize(
         pos += resp.body.len;
     }
     return buf[0..pos];
+}
+
+test "status prefixes preserve complete wire bytes and every output capacity boundary" {
+    const statuses = std.meta.tags(std.http.Status).* ++ [_]std.http.Status{
+        @fromBackingInt(@intCast(0)),
+        @fromBackingInt(@intCast(99)),
+        @fromBackingInt(@intCast(299)),
+        @fromBackingInt(@intCast(999)),
+        @fromBackingInt(@intCast(1023)),
+    };
+    var expected_buffer: [256]u8 = undefined;
+    var output: [256]u8 = undefined;
+    for (statuses) |status| {
+        for ([_]bool{ false, true }) |head_only| {
+            for ([_]bool{ false, true }) |keep_alive| {
+                const framing: []const u8 = if (status == .reset_content)
+                    "content-length: 0\r\n"
+                else if (bodyAllowed(status))
+                    "content-length: 2\r\n"
+                else
+                    "";
+                const expected = try std.fmt.bufPrint(
+                    &expected_buffer,
+                    "HTTP/1.1 {d} {s}\r\ncontent-type: text/plain; charset=utf-8\r\n{s}" ++
+                        "connection: {s}\r\nx-test: value\r\n\r\n{s}",
+                    .{
+                        @backingInt(status),
+                        reason(status),
+                        framing,
+                        if (keep_alive) "keep-alive" else "close",
+                        if (!head_only and bodyAllowed(status)) "hi" else "",
+                    },
+                );
+                const response: Response = .{
+                    .status = status,
+                    .body = "hi",
+                    .headers = &.{.{ .name = "x-test", .value = "value" }},
+                };
+                const actual = try serialize(response, keep_alive, head_only, output[0..expected.len]);
+                try std.testing.expectEqualStrings(expected, actual);
+
+                for (0..expected.len) |capacity| {
+                    @memset(&output, 0xa5);
+                    try std.testing.expectError(
+                        error.NoSpaceLeft,
+                        serialize(response, keep_alive, head_only, output[0..capacity]),
+                    );
+                    try std.testing.expectEqual(@as(u8, 0xa5), output[capacity]);
+                }
+            }
+        }
+    }
+}
+
+test "invalid response headers take precedence over capacity without modifying output" {
+    const responses = [_]Response{
+        .{ .content_type = "text/plain\r\n" },
+        .{ .headers = &.{.{ .name = "bad name", .value = "value" }} },
+        .{ .headers = &.{.{ .name = "x-test", .value = "bad\x7fvalue" }} },
+        .{ .headers = &.{.{ .name = "Content-Length", .value = "0" }} },
+        .{ .headers = &.{.{ .name = "Transfer-Encoding", .value = "chunked" }} },
+        .{ .headers = &.{.{ .name = "Connection", .value = "close" }} },
+    };
+    var output: [128]u8 = undefined;
+    for (responses) |response| {
+        for ([_]std.http.Status{ .ok, @fromBackingInt(@intCast(299)) }) |status| {
+            var invalid = response;
+            invalid.status = status;
+            for (0..output.len + 1) |capacity| {
+                @memset(&output, 0xa5);
+                try std.testing.expectError(
+                    error.InvalidHeader,
+                    serialize(invalid, false, false, output[0..capacity]),
+                );
+                for (output) |byte| {
+                    try std.testing.expectEqual(@as(u8, 0xa5), byte);
+                }
+            }
+        }
+    }
 }
 
 test "parses a complete GET request" {

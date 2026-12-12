@@ -46,6 +46,9 @@ pub const Options = struct {
     /// setup retries on unsupported flags. All calls except wake() must remain
     /// on the initializing OS thread through deinit; no owner migration.
     same_thread: bool = false,
+    /// Network waits avoid storage iowait accounting when Linux 6.15+ advertises
+    /// NO_IOWAIT. Independent of same_thread; older kernels keep their behavior.
+    avoid_iowait: bool = true,
 };
 pub const Error = tcp.Error || uring.Error || error{
     CapacityExceeded,
@@ -200,7 +203,10 @@ const UringLoop = if (is_supported) struct {
         var ring = try uring.Ring.initLogicalWithOptions(
             allocator,
             @intCast(options.max_operations * 2),
-            .{ .same_thread = options.same_thread },
+            .{
+                .same_thread = options.same_thread,
+                .avoid_iowait = options.avoid_iowait,
+            },
         );
         errdefer ring.deinit();
         if (!ring.supportsTimeout()) return error.TimeoutUnsupported;
@@ -978,20 +984,40 @@ test "uring finite waits publish pending reads without releasing borrowed storag
     try loop.release(id);
 }
 
+test "uring TCP can opt out of network iowait policy independently of same-thread mode" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    try std.testing.expect(@as(Options, .{}).avoid_iowait);
+    for ([_]bool{ false, true }) |same_thread| {
+        var loop = try Loop.init(std.testing.allocator, .{
+            .max_sockets = 1,
+            .max_operations = 1,
+            .same_thread = same_thread,
+            .avoid_iowait = false,
+        });
+        defer loop.deinit() catch unreachable;
+        try std.testing.expect(!loop.options.avoid_iowait);
+        try std.testing.expect(!loop.ring.avoid_iowait);
+    }
+}
+
 test "uring same-thread zero polling drives socket read cancellation wake and finite waits" {
-    try testSameThreadSockets(false);
+    try testSocketWaitPolicy(false, false);
 }
 
 test "uring deferred task work drives delayed socket completion cancellation and zero polls" {
-    try testSameThreadSockets(true);
+    try testSocketWaitPolicy(true, false);
 }
 
-fn testSameThreadSockets(require_deferred: bool) !void {
+test "uring NO_IOWAIT socket waits preserve timeout cancellation and wake when advertised" {
+    try testSocketWaitPolicy(false, true);
+}
+
+fn testSocketWaitPolicy(require_deferred: bool, require_no_iowait: bool) !void {
     if (comptime !is_supported) return error.SkipZigTest;
     var loop = try Loop.init(std.testing.allocator, .{
         .max_sockets = 3,
         .max_operations = 2,
-        .same_thread = true,
+        .same_thread = !require_no_iowait,
     });
     defer loop.deinit() catch unreachable;
     const cooperative = abi.setup_cqsize | abi.setup_coop_taskrun | abi.setup_taskrun_flag;
@@ -999,11 +1025,16 @@ fn testSameThreadSockets(require_deferred: bool) !void {
     try std.testing.expect(loop.ring.accepted_setup_flags == abi.setup_cqsize or
         loop.ring.accepted_setup_flags == cooperative or loop.ring.accepted_setup_flags == deferred);
     if (require_deferred and loop.ring.accepted_setup_flags != deferred) return error.SkipZigTest;
+    if (require_no_iowait and loop.ring.setup_features & abi.feature_no_iowait == 0) {
+        return error.SkipZigTest;
+    }
+    try std.testing.expect(loop.options.avoid_iowait);
+    try std.testing.expect(loop.ring.avoid_iowait);
     const pair = try connectedPair(&loop);
     defer loop.close(pair.listener) catch unreachable;
     defer loop.close(pair.client) catch unreachable;
     defer loop.close(pair.server) catch unreachable;
-    try std.testing.expect(loop.options.same_thread);
+    try std.testing.expectEqual(!require_no_iowait, loop.options.same_thread);
     try std.testing.expectEqual(@as(?uring.Cqe, null), try loop.ring.pop());
 
     var buffer: [1]u8 = undefined;
@@ -1041,7 +1072,7 @@ fn testSameThreadSockets(require_deferred: bool) !void {
     try loop.cancel(canceled);
     var retired = false;
     while (!retired) {
-        _ = try loop.runOnce(0);
+        _ = try loop.runOnce(if (require_no_iowait) 1_000_000 else 0);
         if (try loop.takeCompleted()) |completion| {
             try std.testing.expectEqual(canceled, completion.id);
             try std.testing.expectEqual(Result.cancelled, completion.result);

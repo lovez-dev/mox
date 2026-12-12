@@ -46,6 +46,9 @@ const deferred_setup_flags = cooperative_setup_flags | abi.setup_single_issuer |
 /// Older kernels retry cooperative task work, then conservative io_uring on EINVAL.
 pub const Options = struct {
     same_thread: bool = false,
+    /// Suppress storage iowait accounting for blocking CQ waits on Linux 6.15+.
+    /// Ignored unless setup advertises NO_IOWAIT; scheduling and deadlines remain.
+    avoid_iowait: bool = false,
 };
 
 pub const Error = error{
@@ -174,6 +177,9 @@ fn RingWithSyscalls(comptime s: type) type {
         extended_wait: bool = false,
         /// Setup flags accepted by the kernel, including a conservative retry.
         accepted_setup_flags: u32 = 0,
+        /// Feature bits returned by the successful setup, including unknown bits.
+        setup_features: u32 = 0,
+        avoid_iowait: bool = false,
         sq_flags: *u32 = undefined,
         cq_overflow: *u32 = undefined,
         retained_allocator: ?std.mem.Allocator = null,
@@ -223,6 +229,8 @@ fn RingWithSyscalls(comptime s: type) type {
                 .fd = @intCast(descriptor),
                 .user_capacity = entry_capacity,
                 .accepted_setup_flags = parameters.flags,
+                .setup_features = parameters.features,
+                .avoid_iowait = options.avoid_iowait,
             };
             errdefer self.deinit();
 
@@ -415,11 +423,17 @@ fn RingWithSyscalls(comptime s: type) type {
                 }
                 // The common path publishes and blocks in one syscall. Neither a
                 // short submission nor CQ overflow may replay the accepted prefix.
+                // NO_IOWAIT is negotiated only for this potentially blocking wait.
+                // Submission and nonblocking task work retain their original flags.
                 const result = s.uringEnter(
                     self.fd,
                     pending,
                     1,
-                    abi.enter_getevents | (if (finite) abi.enter_ext_arg else @as(u32, 0)),
+                    abi.enter_getevents | (if (finite) abi.enter_ext_arg else @as(u32, 0)) |
+                        (if (self.avoid_iowait and self.setup_features & abi.feature_no_iowait != 0)
+                            abi.enter_no_iowait
+                        else
+                            @as(u32, 0)),
                     if (finite) &arguments else null,
                 );
                 const code = s.errno(result);
@@ -722,7 +736,7 @@ const CompletionTestKernel = struct {
     }
 
     fn uringEnter(_: i32, submit: u32, minimum: u32, enter_flags: u32, _: ?*const anyopaque) isize {
-        if (minimum != 0) return -999;
+        if (minimum != 0 or enter_flags & abi.enter_no_iowait != 0) return -999;
         if (enter_flags & abi.enter_getevents != 0) {
             getevents_calls += 1;
             flags &= ~abi.sq_taskrun;
@@ -780,6 +794,8 @@ test "retained results with a full overflowing CQ do not repeatedly enter withou
             .retained_count = retained.len,
             .user_capacity = 7,
             .user_outstanding = 7,
+            .setup_features = abi.feature_no_iowait,
+            .avoid_iowait = true,
         };
         const taskrun_calls: usize = if (taskrun) 1 else 0;
         for (10..14) |token| {
@@ -830,6 +846,8 @@ test "wait retains a full overflowing CQ while submitting pending SQEs with task
         .retained = &retained,
         .user_capacity = 4,
         .user_outstanding = 3,
+        .setup_features = abi.feature_no_iowait,
+        .avoid_iowait = true,
     };
     try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 30 });
 
@@ -855,8 +873,17 @@ const WaitSubmissionTestKernel = struct {
         submit: u32,
         minimum: u32,
         flags: u32,
+        arguments: ?abi.WaitArguments,
+        timeout: ?abi.Timespec,
     };
-    const Acceptance = enum { all, short_first, busy_first, interrupted_first };
+    const Acceptance = enum {
+        all,
+        short_first,
+        busy_first,
+        interrupted_first,
+        timed_out_first,
+        invalid_first,
+    };
 
     var sq_head: u32 = 0;
     var sq_tail: u32 = 0;
@@ -909,16 +936,39 @@ const WaitSubmissionTestKernel = struct {
             .user_capacity = 8,
             .user_outstanding = cq_tail -% cq_head,
             .extended_wait = true,
+            .setup_features = abi.feature_no_iowait,
+            .avoid_iowait = true,
         };
     }
 
-    fn uringEnter(_: i32, submit: u32, minimum: u32, enter_flags: u32, _: ?*const anyopaque) isize {
+    fn uringEnter(
+        _: i32,
+        submit: u32,
+        minimum: u32,
+        enter_flags: u32,
+        arguments: ?*const anyopaque,
+    ) isize {
         if (call_count == calls.len or submit != sq_tail -% sq_head) return -999;
-        calls[call_count] = .{ .submit = submit, .minimum = minimum, .flags = enter_flags };
+        const wait_arguments: ?*const abi.WaitArguments = if (arguments) |value|
+            @ptrCast(@alignCast(value))
+        else
+            null;
+        calls[call_count] = .{
+            .submit = submit,
+            .minimum = minimum,
+            .flags = enter_flags,
+            .arguments = if (wait_arguments) |value| value.* else null,
+            .timeout = if (wait_arguments) |value|
+                @as(*const abi.Timespec, @ptrFromInt(value.timeout)).*
+            else
+                null,
+        };
         call_count += 1;
         if (enter_flags & abi.enter_getevents != 0) flags &= ~abi.sq_taskrun;
         if (acceptance == .busy_first and call_count == 1) return -16;
         if (acceptance == .interrupted_first and call_count == 1) return -4;
+        if (acceptance == .timed_out_first and call_count == 1) return -62;
+        if (acceptance == .invalid_first and call_count == 1) return -22;
 
         const accepted = if (acceptance == .short_first and call_count == 1)
             @min(submit, 1)
@@ -1080,7 +1130,7 @@ test "wait continues to block for completion after shared task work submits pend
             try std.testing.expectEqual(@as(usize, 2), Kernel.call_count);
             try std.testing.expectEqual(@as(u32, 0), Kernel.calls[1].submit);
             try std.testing.expectEqual(@as(u32, 1), Kernel.calls[1].minimum);
-            const expected_flags = abi.enter_getevents |
+            const expected_flags = abi.enter_getevents | abi.enter_no_iowait |
                 (if (timeout_ns != null) abi.enter_ext_arg else @as(u32, 0));
             try std.testing.expectEqual(expected_flags, Kernel.calls[1].flags);
             try std.testing.expectEqual(@as(u64, 30), (try ring.pop()).?.user_data);
@@ -1101,7 +1151,7 @@ test "wait without task work combines pending submission and blocking wait in on
         try std.testing.expectEqual(@as(usize, 1), Kernel.call_count);
         try std.testing.expectEqual(@as(u32, 1), Kernel.calls[0].submit);
         try std.testing.expectEqual(@as(u32, 1), Kernel.calls[0].minimum);
-        const expected_flags = abi.enter_getevents |
+        const expected_flags = abi.enter_getevents | abi.enter_no_iowait |
             (if (timeout_ns != null) abi.enter_ext_arg else @as(u32, 0));
         try std.testing.expectEqual(expected_flags, Kernel.calls[0].flags);
         try std.testing.expectEqual(@as(u64, 30), (try ring.pop()).?.user_data);
@@ -1109,17 +1159,132 @@ test "wait without task work combines pending submission and blocking wait in on
     }
 }
 
+test "NO_IOWAIT requires opt in and advertised support only for blocking waits" {
+    const Kernel = WaitSubmissionTestKernel;
+    try std.testing.expect(!@as(Options, .{}).avoid_iowait);
+    try std.testing.expectEqual(@as(u32, 1 << 7), abi.enter_no_iowait);
+    try std.testing.expectEqual(@as(u32, 1 << 17), abi.feature_no_iowait);
+    for ([_]bool{ false, true }) |opt_in| {
+        for ([_]bool{ false, true }) |supported| {
+            for ([_]?u64{ 0, 1000, null }) |timeout_ns| {
+                Kernel.reset(false, false, .all);
+                var ring = Kernel.makeRing();
+                ring.avoid_iowait = opt_in;
+                ring.setup_features = abi.feature_ext_arg |
+                    (if (supported) abi.feature_no_iowait else @as(u32, 0));
+                try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 30 });
+
+                const blocking = timeout_ns == null or timeout_ns.? != 0;
+                try std.testing.expectEqual(blocking, try ring.wait(timeout_ns));
+                try std.testing.expectEqual(@as(usize, 1), Kernel.call_count);
+                const call = Kernel.calls[0];
+                const finite = timeout_ns != null and timeout_ns.? != 0;
+                const expected_flags: u32 = if (blocking)
+                    abi.enter_getevents | (if (finite) abi.enter_ext_arg else @as(u32, 0)) |
+                        (if (opt_in and supported) abi.enter_no_iowait else @as(u32, 0))
+                else
+                    0;
+                try std.testing.expectEqual(expected_flags, call.flags);
+                try std.testing.expectEqual(@as(u32, @intFromBool(blocking)), call.minimum);
+                try std.testing.expectEqual(@as(u32, 1), call.submit);
+                if (finite) {
+                    try std.testing.expectEqual(@as(u64, 0), call.arguments.?.signal_mask);
+                    try std.testing.expectEqual(@as(u32, 0), call.arguments.?.signal_mask_size);
+                    try std.testing.expect(call.arguments.?.timeout != 0);
+                    try std.testing.expectEqualDeep(
+                        abi.Timespec{ .seconds = 0, .nanoseconds = 999 },
+                        call.timeout.?,
+                    );
+                } else {
+                    try std.testing.expectEqual(@as(?abi.WaitArguments, null), call.arguments);
+                    try std.testing.expectEqual(@as(?abi.Timespec, null), call.timeout);
+                }
+                if (blocking) {
+                    try std.testing.expectEqual(@as(u64, 30), (try ring.pop()).?.user_data);
+                    try std.testing.expectEqual(@as(u32, 0), ring.outstanding());
+                } else {
+                    try std.testing.expectEqual(@as(u32, 1), ring.outstanding());
+                }
+            }
+        }
+    }
+}
+
+test "NO_IOWAIT blocking errors retain published SQEs without replay or EINVAL retry" {
+    const Kernel = WaitSubmissionTestKernel;
+    for ([_]Kernel.Acceptance{ .interrupted_first, .busy_first, .invalid_first, .timed_out_first }) |mode| {
+        Kernel.reset(false, false, mode);
+        var ring = Kernel.makeRing();
+        try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 30 });
+        try ring.enqueue(.{ .opcode = abi.op_async_cancel, .address = 30, .user_data = 31 });
+
+        switch (mode) {
+            .interrupted_first => try std.testing.expectError(error.Interrupted, ring.wait(1000)),
+            .busy_first => try std.testing.expectError(error.WouldBlock, ring.wait(1000)),
+            .invalid_first => try std.testing.expectError(error.InvalidArgument, ring.wait(1000)),
+            .timed_out_first => try std.testing.expect(!try ring.wait(1000)),
+            else => unreachable,
+        }
+        try std.testing.expectEqual(
+            abi.enter_getevents | abi.enter_ext_arg | abi.enter_no_iowait,
+            Kernel.calls[0].flags,
+        );
+        try std.testing.expectEqual(@as(u32, 1), Kernel.calls[0].minimum);
+        try std.testing.expectEqual(@as(u32, 2), Kernel.calls[0].submit);
+        try std.testing.expectEqual(@as(u32, 2), Kernel.sq_tail);
+        try std.testing.expectEqual(@as(u32, 2), ring.outstanding());
+        if (mode == .timed_out_first) {
+            // ETIME keeps the original nonblocking flush of the unaccepted SQEs.
+            try std.testing.expectEqual(@as(usize, 2), Kernel.call_count);
+            try std.testing.expectEqual(@as(u32, 2), Kernel.calls[1].submit);
+            try std.testing.expectEqual(@as(u32, 0), Kernel.calls[1].minimum);
+            try std.testing.expectEqual(@as(u32, 0), Kernel.calls[1].flags);
+            try std.testing.expectEqual(@as(u32, 2), Kernel.sq_head);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), Kernel.call_count);
+            try std.testing.expectEqual(@as(u32, 0), Kernel.sq_head);
+        }
+    }
+}
+
+test "NO_IOWAIT short blocking submission flushes only the unaccepted cancel suffix" {
+    const Kernel = WaitSubmissionTestKernel;
+    Kernel.reset(false, false, .short_first);
+    var ring = Kernel.makeRing();
+    try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 30 });
+    try ring.enqueue(.{ .opcode = abi.op_async_cancel, .address = 30, .user_data = 31 });
+
+    try std.testing.expect(try ring.wait(null));
+    try std.testing.expectEqual(@as(usize, 2), Kernel.call_count);
+    try std.testing.expectEqual(@as(u32, 2), Kernel.calls[0].submit);
+    try std.testing.expectEqual(abi.enter_getevents | abi.enter_no_iowait, Kernel.calls[0].flags);
+    try std.testing.expectEqual(@as(u32, 1), Kernel.calls[1].submit);
+    try std.testing.expectEqual(@as(u32, 0), Kernel.calls[1].minimum);
+    try std.testing.expectEqual(@as(u32, 0), Kernel.calls[1].flags);
+    try std.testing.expectEqual(@as(u32, 2), Kernel.sq_head);
+    try std.testing.expectEqual(@as(u32, 2), ring.outstanding());
+    try std.testing.expectEqual(@as(u64, 30), (try ring.pop()).?.user_data);
+    try std.testing.expectEqual(@as(u32, 1), ring.outstanding());
+}
+
 test "Linux same-thread owner blocked in enter is woken from another thread" {
-    try testSameThreadWake(false);
+    try testOwnerWake(false, false);
 }
 
 test "Linux deferred owner blocked in enter is woken from another thread" {
-    try testSameThreadWake(true);
+    try testOwnerWake(true, false);
 }
 
-fn testSameThreadWake(require_deferred: bool) !void {
+test "Linux NO_IOWAIT waits time out and wake from another thread when advertised" {
+    try testOwnerWake(false, true);
+}
+
+fn testOwnerWake(require_deferred: bool, require_no_iowait: bool) !void {
     if (comptime !is_supported) return error.SkipZigTest;
-    var ring = try Ring.initLogicalWithOptions(std.testing.allocator, 1, .{ .same_thread = true });
+    var ring = try Ring.initLogicalWithOptions(std.testing.allocator, 1, .{
+        .same_thread = !require_no_iowait,
+        .avoid_iowait = require_no_iowait,
+    });
     defer ring.deinit();
     try std.testing.expect(ring.accepted_setup_flags == abi.setup_cqsize or
         ring.accepted_setup_flags == cooperative_setup_flags or
@@ -1128,6 +1293,11 @@ fn testSameThreadWake(require_deferred: bool) !void {
         return error.SkipZigTest;
     }
     if (!ring.supportsTimeout()) return error.SkipZigTest;
+    if (require_no_iowait) {
+        if (ring.setup_features & abi.feature_no_iowait == 0) return error.SkipZigTest;
+        try std.testing.expect(ring.avoid_iowait);
+        try std.testing.expect(!try ring.wait(1_000_000));
+    }
 
     const Observer = struct {
         ring: *const Ring,
