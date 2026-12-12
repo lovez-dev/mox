@@ -1705,10 +1705,13 @@ const Server = struct {
                 self.beginDrain(true);
             }
             const memory_pressure = self.budget.isUnderPressure();
-            var poll_until = self.loop.now() + 20_000_000;
+            // One snapshot bounds this pass; queued success still wins cancellation races.
+            // Sampling per connection adds linear clock overhead to every keepalive batch.
+            const poll_now = self.loop.now();
+            var poll_until = poll_now + 20_000_000;
             for (self.connections.items) |c| {
                 if (c.transport.read_ahead_deadline != null) {
-                    if (c.readAheadDeadline(self.loop.now())) |deadline| {
+                    if (c.readAheadDeadline(poll_now)) |deadline| {
                         poll_until = @min(poll_until, deadline);
                     }
                 }
@@ -3501,26 +3504,45 @@ test "queued read ahead success wins expiry after the preceding send completes" 
         const c = pair.c;
         var clock_value = server.loop.now();
         server.loop.runtime.clock = .{ .context = &clock_value, .read = Clock.read };
+        const request = "GET /queued HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        const sent = try server.loop.sendAll(pair.client, request, .{});
+        const wait_until = io.wallTimeMs() + 5000;
+        // Drain the client write before submitting RECV. BSD writes can finish inline,
+        // and its native loop does not poll kqueue while a completion awaits delivery.
+        while (true) {
+            if (io.wallTimeMs() >= wait_until) return error.TestTimedOut;
+            var results: [1]t.Completion = undefined;
+            if (try server.loop.poll(&results, .{ .until = server.loop.now() + 20_000_000 }) == 0)
+                continue;
+            try std.testing.expectEqual(sent, results[0].id.?);
+            try std.testing.expectEqual(t.Kind.send, results[0].kind);
+            try results[0].check();
+            try std.testing.expectEqual(request.len, results[0].bytes);
+            break;
+        }
+
         try c.readAhead();
         const id = c.transport.read_ahead_id.?;
-        _ = try server.loop.sendAll(
-            pair.client,
-            "GET /queued HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
-            .{},
-        );
-        server.listener_pending += 1;
-        const wait_until = io.wallTimeMs() + 5000;
-        while (true) {
-            if (adapter_queued and server.loop.operations[id.index].state == .done) break;
-            if (!adapter_queued and
-                server.loop.runtime.loop.operations.counts().completed >= 2) break;
+        const native_id = server.loop.operations[id.index].native_id.?;
+        const native_slot = &server.loop.runtime.loop.operations.slots[native_id.slot];
+        // Observe this receive's terminal state, rather than a platform-dependent
+        // completion count. Neither queue may deliver it to the server before expiry.
+        while (native_slot.state != .completed) {
             if (io.wallTimeMs() >= wait_until) return error.TestTimedOut;
-            // Collect real kernel completions without handing the receive to the server.
             try server.loop.runtime.runOnce(20_000_000);
-            if (adapter_queued) _ = try server.loop.poll(&.{}, .none);
         }
+        try std.testing.expectEqual(native_id.generation, native_slot.generation);
+        try std.testing.expect(native_slot.result == .read);
+        try std.testing.expect(native_slot.result.read == .bytes);
+        const received_len = native_slot.result.read.bytes;
+        try std.testing.expect(received_len > 0);
+        try std.testing.expect(received_len <= request.len);
+        try std.testing.expectEqualStrings(request[0..received_len], c.transport.scratch[0..received_len]);
         if (adapter_queued) {
+            try std.testing.expectEqual(@as(usize, 0), try server.loop.poll(&.{}, .none));
+            try std.testing.expectEqual(.done, server.loop.operations[id.index].state);
             try std.testing.expectEqual(t.Status.ok, server.loop.operations[id.index].result.status);
+            try std.testing.expectEqual(received_len, server.loop.operations[id.index].result.bytes);
         }
         try std.testing.expectEqual(@as(usize, 1), server.admission.active);
         // SEND's callback and expiry run before this already-successful RECV is delivered.
@@ -3536,20 +3558,25 @@ test "queued read ahead success wins expiry after the preceding send completes" 
         try std.testing.expectEqual(@as(?u64, null), c.readAheadDeadline(server.loop.now()));
         try std.testing.expect(!c.transport.closing);
         try std.testing.expect(!c.transport.read_ahead_timed_out);
+        const delivery_until = io.wallTimeMs() + 5000;
+        var queued_delivered = false;
         while (c.batch.len == 0) {
+            if (io.wallTimeMs() >= delivery_until) return error.TestTimedOut;
             var results: [1]t.Completion = undefined;
-            if (try server.loop.poll(&results, .{ .until = server.loop.now() + 5_000_000_000 }) == 0)
-                return error.TestTimedOut;
-            if (results[0].tag == 0) {
-                server.listener_pending -= 1;
-                try results[0].check();
-            } else {
-                try std.testing.expectEqual(t.Kind.recv, results[0].kind);
-                try std.testing.expectEqual(t.Status.ok, results[0].status);
-                c.transport.pending -= 1;
-                try c.completed(results[0]);
+            if (try server.loop.poll(&results, .{ .until = server.loop.now() + 20_000_000 }) == 0)
+                continue;
+            try std.testing.expectEqual(@intFromPtr(c), results[0].tag);
+            try std.testing.expectEqual(t.Kind.recv, results[0].kind);
+            try std.testing.expectEqual(t.Status.ok, results[0].status);
+            if (!queued_delivered) {
+                try std.testing.expectEqual(id, results[0].id.?);
+                try std.testing.expectEqual(received_len, results[0].bytes);
+                queued_delivered = true;
             }
+            c.transport.pending -= 1;
+            try c.completed(results[0]);
         }
+        try std.testing.expect(queued_delivered);
         try std.testing.expect(!c.transport.closing);
         try std.testing.expectEqual(@as(usize, 1), server.admission.active);
         try std.testing.expectEqual(@as(u64, 1), collector.completed_requests.load(.monotonic));
