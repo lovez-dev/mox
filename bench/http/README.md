@@ -28,6 +28,9 @@ The steady-state workloads do not exercise deadlines. To avoid charging only MOX
 Axum's configured server does not provide, this benchmark disables MOX request/idle deadlines and
 fasthttp read/write/idle timeouts. MOX production defaults remain unchanged.
 
+The echo route body cap is aligned at 2 MiB: Axum's `Bytes` extractor uses its 2 MiB default, and
+MOX/fasthttp are configured to match it.
+
 | Workload | Request | Required response |
 | --- | --- | --- |
 | plain | `GET /plain` | 200, `text/plain`, `Hello, World!` |

@@ -34,7 +34,7 @@ func main() {
 		ReadTimeout:        0,
 		WriteTimeout:       0,
 		IdleTimeout:        0,
-		MaxRequestBodySize: 4 * 1024 * 1024,
+		MaxRequestBodySize: 2 * 1024 * 1024,
 	}
 	log.Fatal(server.ListenAndServe("127.0.0.1:8080"))
 }
