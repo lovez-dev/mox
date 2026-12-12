@@ -29,7 +29,7 @@ func main() {
 		ctx.SetBody(ctx.PostBody())
 	})
 	server := &fasthttp.Server{
-		Handler:            routes.Handler,
+		Handler: routes.Handler,
 		// Match axum's benchmark setup; production timeout defaults are not changed.
 		ReadTimeout:        0,
 		WriteTimeout:       0,
