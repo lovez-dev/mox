@@ -15,6 +15,9 @@ comparative samples finish. It uses the unchanged benchmark executable with veri
 a symbolized report, executable, traffic checks and setup/recorder logs. These instrumented
 samples are excluded from throughput comparisons and the acceptance gate. Profiling failures
 remain visible even when the comparison gate has already failed.
+The workflow profiles plain HTTP with one persistent connection, matching the latency-sensitive
+comparison scenario. The profiling script also accepts `--connections 64` for concurrency analysis;
+the selected configuration is recorded in its JSON and summary.
 
 ## Workloads and fairness
 

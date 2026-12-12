@@ -222,15 +222,27 @@ pub const Router = struct {
         return entry.on_body;
     }
 
-    /// Append captures to `params` on a match; a miss preserves its previous length.
-    /// Capture names borrow route strings and values borrow `target`. Keep both valid
-    /// until the captures are no longer used.
+    /// Copy a matched entry. Captures follow the borrowing rules of `matchEntryRef`.
     pub fn matchEntry(
         self: *const Router,
         method: std.http.Method,
         target: []const u8,
         params: *Params,
     ) ?Entry {
+        return (self.matchEntryRef(method, target, params) orelse return null).*;
+    }
+
+    /// Borrow a matched entry from immutable router storage until `Router.deinit`.
+    /// Matching never moves entries, and returned pointers survive subsequent matches.
+    /// Append captures to `params` on a match; a miss preserves its previous length.
+    /// Capture names borrow route strings and values borrow `target`. Keep both valid
+    /// until the captures are no longer used.
+    pub fn matchEntryRef(
+        self: *const Router,
+        method: std.http.Method,
+        target: []const u8,
+        params: *Params,
+    ) ?*const Entry {
         var buffer: [max_segments][]const u8 = undefined;
         return search(self.root, splitPath(target, &buffer), target, method, params);
     }
@@ -356,7 +368,7 @@ fn search(
     target: []const u8,
     method: std.http.Method,
     params: *Params,
-) ?Entry {
+) ?*const Entry {
     if (segments.len == 0) {
         return entryAt(node, method);
     }
@@ -398,15 +410,15 @@ fn search(
     return null;
 }
 
-fn entryAt(node: *Node, method: std.http.Method) ?Entry {
-    for (node.entries.items) |entry| {
+fn entryAt(node: *Node, method: std.http.Method) ?*const Entry {
+    for (node.entries.items) |*entry| {
         if (entry.method == method) {
             return entry;
         }
     }
     // Fall back from HEAD to GET; response serialization suppresses the body.
     if (method == .HEAD) {
-        for (node.entries.items) |entry| {
+        for (node.entries.items) |*entry| {
             if (entry.method == .GET) {
                 return entry;
             }
@@ -535,6 +547,52 @@ test "catch-all captures the remainder with a leading slash" {
     // Literal siblings retain precedence.
     var sibling: Params = .{};
     try std.testing.expectEqual(@as(?Handler, probe), router.match(.GET, "/users/me", &sibling));
+}
+
+test "borrowed entries remain stable across matches and method rollback preserves captures" {
+    var definitions = [_]Route{
+        .{ .method = .POST, .path = "/items/fixed", .handler = probe },
+        .{ .method = .GET, .path = "/items/:id", .handler = probe },
+        .{ .method = .DELETE, .path = "/files/:failed/end", .handler = probe },
+        .{ .method = .GET, .path = "/files/*rest", .handler = probe },
+    };
+    var router = try Router.init(std.testing.allocator, &definitions);
+    defer router.deinit();
+    // The definitions container is no longer needed after initialization.
+    definitions[1].path = "/changed";
+
+    var params: Params = .{};
+    try std.testing.expect(params.push("existing", "kept"));
+    const parameter = router.matchEntryRef(.GET, "/items/fixed", &params).?;
+    try std.testing.expectEqualStrings("/items/:id", parameter.path);
+    try std.testing.expectEqualStrings("fixed", params.get("id").?);
+    try std.testing.expectEqualStrings("kept", params.get("existing").?);
+
+    var head_params: Params = .{};
+    try std.testing.expect(parameter == router.matchEntryRef(.HEAD, "/items/other", &head_params).?);
+    try std.testing.expectEqualStrings("other", head_params.get("id").?);
+    var literal_params: Params = .{};
+    const literal = router.matchEntryRef(.POST, "/items/fixed", &literal_params).?;
+    try std.testing.expect(literal != parameter);
+    try std.testing.expectEqual(@as(usize, 0), literal_params.len);
+    const copied = router.matchEntry(.GET, "/items/copied", &literal_params).?;
+    try std.testing.expectEqualStrings(parameter.path, copied.path);
+    try std.testing.expectEqual(parameter.handler, copied.handler);
+
+    var fallback_params: Params = .{};
+    try std.testing.expect(fallback_params.push("existing", "kept"));
+    const wildcard = router.matchEntryRef(.GET, "/files/value/end", &fallback_params).?;
+    try std.testing.expectEqualStrings("/files/*rest", wildcard.path);
+    try std.testing.expectEqualStrings("/value/end", fallback_params.get("rest").?);
+    try std.testing.expect(fallback_params.get("failed") == null);
+    try std.testing.expectEqual(@as(usize, 2), fallback_params.len);
+    try std.testing.expect(router.matchEntryRef(.PUT, "/files/value/end", &fallback_params) == null);
+    try std.testing.expectEqual(@as(usize, 2), fallback_params.len);
+    try std.testing.expectEqualStrings("kept", fallback_params.get("existing").?);
+    try std.testing.expectEqualStrings("/value/end", fallback_params.get("rest").?);
+    try std.testing.expectEqualStrings("/items/:id", parameter.path);
+    var final_params: Params = .{};
+    try std.testing.expect(parameter == router.matchEntryRef(.GET, "/items/final", &final_params).?);
 }
 
 test "literal method mismatch falls back to a parameter without changing path precedence" {

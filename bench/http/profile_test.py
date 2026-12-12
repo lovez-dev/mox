@@ -51,6 +51,15 @@ class ProfileTests(unittest.TestCase):
             self.assertIn("FAIL", (directory / "summary.md").read_text())
             collect.assert_not_called()
 
+    def test_summary_records_selected_connection_count(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            result = {"success": True, "connections": 1}
+            with patch.dict(os.environ, {}, clear=True):
+                PROFILE.write_summary(directory, result)
+            self.assertIn("1 connections / pipeline 1", (directory / "summary.md").read_text())
+            self.assertEqual(json.loads((directory / "profile.json").read_text())["connections"], 1)
+
     def test_discovers_package_perf_when_kernel_wrapper_is_unusable(self):
         results = [
             {"exit_code": 255, "stderr": "perf not found for this kernel"},
@@ -187,13 +196,17 @@ class ProfileTests(unittest.TestCase):
                 patch.object(PROFILE.benchmark, "server", return_value=server_context),
                 patch.object(PROFILE.benchmark, "load", side_effect=[
                     valid_load(2), {**valid_load(), "errors": 1},
-                ]),
+                ]) as load,
                 patch.object(PROFILE, "verify_target", return_value={}),
                 patch.object(PROFILE.subprocess, "Popen", return_value=recorder),
                 patch.object(PROFILE, "control_recording", return_value=b"ack\n"),
                 self.assertRaisesRegex(RuntimeError, "response/duration validation"),
             ):
-                PROFILE.collect("perf", Path("mox"), Path("loadgen"), directory, {})
+                PROFILE.collect("perf", Path("mox"), Path("loadgen"), directory, {"connections": 1})
+            self.assertEqual(
+                [(call.args[4], call.args[5], call.args[6], call.args[7]) for call in load.call_args_list],
+                [("plain", 1, 1, 2), ("plain", 1, 1, 10)],
+            )
             recorder.send_signal.assert_called_once()
             recorder.wait.assert_called_once_with(timeout=10)
             server_context.__exit__.assert_called_once()

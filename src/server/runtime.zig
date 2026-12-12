@@ -363,11 +363,18 @@ const Server = struct {
 
         fn finishBatch(c: *Connection, complete: bool) void {
             for (c.batch.entries[0..c.batch.len]) |*entry| {
-                if (!complete and entry.observation.error_name == null) {
-                    entry.observation.error_name = c.request_state.observation.error_name;
-                }
-                if (entry.observation.finish(c.observationNow(&entry.observation), complete)) |event| {
-                    if (c.server.config.on_request_complete) |callback| callback(event);
+                // Inactive entries carry admission only; their other observation fields
+                // are deliberately uninitialized and must not reach timestamps or events.
+                if (entry.observation.active) {
+                    if (!complete and entry.observation.error_name == null) {
+                        entry.observation.error_name = c.request_state.observation.error_name;
+                    }
+                    if (entry.observation.finish(
+                        c.observationNow(&entry.observation),
+                        complete,
+                    )) |event| {
+                        if (c.server.config.on_request_complete) |callback| callback(event);
+                    }
                 }
                 if (entry.admitted) c.server.admission.release();
             }
@@ -376,12 +383,14 @@ const Server = struct {
         }
 
         fn finishObservation(c: *Connection, complete: bool) void {
-            if (c.request_state.observation.finish(
-                c.observationNow(&c.request_state.observation),
-                complete,
-            )) |event| {
-                if (c.server.config.on_request_complete) |callback| {
-                    callback(event);
+            if (c.request_state.observation.active) {
+                if (c.request_state.observation.finish(
+                    c.observationNow(&c.request_state.observation),
+                    complete,
+                )) |event| {
+                    if (c.server.config.on_request_complete) |callback| {
+                        callback(event);
+                    }
                 }
             }
             c.releaseHttpAdmission();
@@ -518,7 +527,7 @@ const Server = struct {
                     const head_len = req.head.len + 4;
                     // Only complete, non-streaming loop handlers borrow input. Upload and
                     // worker callbacks retain the stable-head path before any mutation.
-                    const matched_entry = c.server.router.matchEntry(
+                    const matched_entry = c.server.router.matchEntryRef(
                         req.method,
                         req.path,
                         &c.request_state.params,
@@ -540,7 +549,7 @@ const Server = struct {
                         c.request_state.request = http.rebaseHead(req, c.input(), copy);
                         c.removeInput(head_len);
                         c.request_state.params = .{};
-                        c.request_state.entry = c.server.router.matchEntry(
+                        c.request_state.entry = c.server.router.matchEntryRef(
                             req.method,
                             c.request_state.request.?.path,
                             &c.request_state.params,
@@ -914,15 +923,21 @@ const Server = struct {
             c.transport.output.items.len = output_start + header_len;
             try c.transport.output.appendSlice(c.allocator(), body);
             _ = c.recordHandlerFailure();
-            c.request_state.observation.status = @intCast(@backingInt(response.status));
+            if (c.request_state.observation.active) {
+                c.request_state.observation.status = @intCast(@backingInt(response.status));
+            }
             const deadline = c.options().deadline;
             if (deadline) |value| {
                 c.batch.deadline = if (c.batch.deadline) |current| @min(current, value) else value;
             }
-            c.batch.entries[c.batch.len] = .{
-                .observation = c.request_state.observation,
-                .admitted = c.request_state.admitted,
-            };
+            const entry = &c.batch.entries[c.batch.len];
+            entry.admitted = c.request_state.admitted;
+            if (c.request_state.observation.active) {
+                entry.observation = c.request_state.observation;
+            } else {
+                // Admission outlives the request arena even when no observation is needed.
+                entry.observation.active = false;
+            }
             c.batch.len += 1;
             c.batch.close_after = !c.request_state.keep_alive or c.server.draining;
             c.request_state.admitted = false;
@@ -2209,6 +2224,7 @@ test "websocket upgrade separates allocation failure and preserves the first err
 }
 
 const ProxyDispatchTest = struct {
+    entry: routing.Entry = undefined,
     server: Server = undefined,
     connection: Server.Connection = undefined,
 
@@ -2225,6 +2241,12 @@ const ProxyDispatchTest = struct {
     };
 
     fn init(self: *ProxyDispatchTest, selected: routing.Route, request: []const u8) !void {
+        self.entry = .{
+            .method = selected.method,
+            .path = selected.path,
+            .handler = selected.handler,
+            .proxy = selected.proxy,
+        };
         try self.server.init(.{
             .gpa = std.testing.allocator,
             .address = t.Address.loopback(0),
@@ -2239,12 +2261,7 @@ const ProxyDispatchTest = struct {
             .request_state = .{
                 .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
                 .request = http.parse(request).request,
-                .entry = .{
-                    .method = selected.method,
-                    .path = selected.path,
-                    .handler = selected.handler,
-                    .proxy = selected.proxy,
-                },
+                .entry = &self.entry,
             },
         };
     }
@@ -2401,9 +2418,9 @@ test "handler failures keep the original error in server observations only" {
 
     const parsed = http.parse("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     try std.testing.expect(parsed == .request);
-    const cases = [_]struct { entry: ?routing.Entry, cause: anyerror }{
+    const cases = [_]struct { entry: ?*const routing.Entry, cause: anyerror }{
         .{
-            .entry = .{ .method = .GET, .handler = handlers.route },
+            .entry = &.{ .method = .GET, .handler = handlers.route },
             .cause = error.InternalRouteFailure,
         },
         .{ .entry = null, .cause = error.InternalFallbackFailure },
@@ -3000,6 +3017,91 @@ test "queued responses release admission before parsing the next pipelined head"
             collector.completed_requests.load(.monotonic),
         );
         try std.testing.expectEqual(@as(u64, 0), collector.aborted_requests.load(.monotonic));
+    }
+}
+
+test "inactive observations preserve pipeline admission ordering and shutdown retirement" {
+    const Handler = struct {
+        fn handle(ctx: *context_types.Context) !response_types.Response {
+            return .{ .body = ctx.param("id").? };
+        }
+    };
+    for ([_]bool{ false, true }) |immediate| {
+        var server: Server = undefined;
+        try server.init(.{
+            .gpa = std.testing.allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{.{ .method = .GET, .path = "/item/:id", .handler = Handler.handle }},
+            .executor = .disabled,
+            .max_connections = 1,
+            .max_inflight_requests = 2,
+            .request_timeout_ms = 0,
+            .idle_timeout_ms = 0,
+            .metrics = null,
+            .on_request_complete = null,
+        });
+        defer server.deinit();
+        const gpa = server.budget.allocator();
+        const c = try gpa.create(Server.Connection);
+        c.* = .{
+            .server = &server,
+            .transport = .{ .handle = null, .sending = true },
+            .request_state = .{ .arena = std.heap.ArenaAllocator.init(gpa) },
+            .batching = true,
+        };
+        server.connections.append(gpa, c) catch |err| {
+            c.request_state.deinit(&server.budget);
+            gpa.destroy(c);
+            return err;
+        };
+        defer {
+            server.beginDrain(true);
+            server.reap();
+        }
+        try c.transport.input.appendSlice(gpa, "GET /item/first HTTP/1.1\r\nHost: x\r\n\r\n" ++
+            "GET /item/second HTTP/1.1\r\nHost: x\r\n\r\n" ++
+            "GET /item/third HTTP/1.1\r\nHost: x\r\n\r\n");
+        try c.processOne();
+        try c.processOne();
+        const pending_head = c.input();
+        try c.processOne();
+        try std.testing.expectEqualStrings(pending_head, c.input());
+        try std.testing.expect(c.request_state.request == null);
+        try std.testing.expectEqual(@as(usize, 2), c.batch.len);
+        try std.testing.expectEqual(@as(usize, 2), server.admission.active);
+        try std.testing.expectEqual(null, c.batch.deadline);
+        try std.testing.expectEqual(null, c.options().deadline);
+        try std.testing.expect(!c.request_state.observation.active);
+        for (c.batch.entries[0..c.batch.len]) |*entry| {
+            try std.testing.expect(!entry.observation.active);
+            try std.testing.expectEqual(null, entry.observation.finish(0, true));
+            try std.testing.expect(entry.admitted);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, c.transport.output.items, "firstHTTP/1.1") != null);
+        try std.testing.expect(std.mem.endsWith(u8, c.transport.output.items, "second"));
+        std.mem.swap(std.ArrayListUnmanaged(u8), &c.transport.output, &c.transport.tx);
+        // Model the outstanding SEND borrow: neither shutdown nor reap may release it.
+        {
+            c.transport.pending = 1;
+            defer c.transport.pending = 0;
+            server.beginDrain(immediate);
+            server.reap();
+            try std.testing.expectEqual(@as(usize, 1), server.connections.items.len);
+            try std.testing.expectEqual(@as(usize, 2), server.admission.active);
+            try std.testing.expectEqual(immediate, c.transport.closing);
+        }
+        try c.completeClient(.{
+            .id = null,
+            .handle = t.invalid_handle,
+            .kind = .send,
+            .status = if (immediate) .canceled else .ok,
+        });
+        try std.testing.expect(c.transport.closing);
+        try std.testing.expectEqual(@as(usize, if (immediate) 2 else 0), server.admission.active);
+        server.reap();
+        server.reap();
+        try std.testing.expectEqual(@as(usize, 0), server.connections.items.len);
+        try std.testing.expectEqual(@as(usize, 0), server.admission.active);
     }
 }
 

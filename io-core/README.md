@@ -42,8 +42,11 @@ cancellation and failure. Close every listener/stream and cancel private pending
 
 Linux callers can opt into `Options.same_thread` (`IoRuntime.Options.io.same_thread`) when
 initialization, submission, driving and destruction stay on one OS thread; only `wake()` may
-run elsewhere. This requests cooperative task work with explicit nonblocking progress.
-Kernels rejecting those setup flags retry conservative io_uring, with no epoll fallback.
+run elsewhere. This prefers `SINGLE_ISSUER | DEFER_TASKRUN` (Linux 6.1+) together with
+`COOP_TASKRUN | TASKRUN_FLAG`. Explicit `GETEVENTS` calls progress deferred work during
+nonblocking polling as well as blocking waits. On `EINVAL`, initialization retries cooperative
+task work, then conservative io_uring; other errors propagate without retry. This preserves
+the Linux 5.19 minimum and never falls back to epoll or rebuilds a live ring.
 The default remains portable between serialized owner threads. The HTTP server's private loop
 uses the same-thread contract.
 

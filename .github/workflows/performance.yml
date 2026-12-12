@@ -99,7 +99,7 @@ jobs:
         run: |
           set -o pipefail
           ulimit -n 65536
-          python3 bench/http/profile.py 2>&1 | tee tmp/http-performance/profile/runner.log
+          python3 bench/http/profile.py --connections 1 2>&1 | tee tmp/http-performance/profile/runner.log
       - name: Upload raw samples, logs and environment
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

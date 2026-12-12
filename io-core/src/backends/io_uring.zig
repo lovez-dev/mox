@@ -15,11 +15,13 @@
 //! the kernel can allocate for requests and NODROP completion overflow.
 //!
 //! Default setup uses only CQSIZE and permits serialized owner migration. Explicit
-//! same_thread mode requests COOP_TASKRUN | TASKRUN_FLAG and requires the same OS
-//! thread from init through deinit, including every submit, poll, and wait. Only
-//! wake() is exempt. EINVAL retries CQSIZE alone; no readiness fallback is used.
-//! SQPOLL, IOPOLL, DEFER_TASKRUN, and issuer flags are never enabled. NODROP and an
-//! opcode probe are mandatory; SINGLE_MMAP and EXT_ARG are optional.
+//! same_thread mode prefers SINGLE_ISSUER | DEFER_TASKRUN with COOP_TASKRUN and
+//! TASKRUN_FLAG, requiring the same OS thread from init through deinit, including
+//! every submit, poll, and wait. Only wake() is exempt. EINVAL retries cooperative
+//! task work, then CQSIZE alone; no readiness fallback is used. Nonblocking drives
+//! explicitly enter GETEVENTS when TASKRUN_FLAG signals deferred work. SQPOLL and
+//! IOPOLL are never enabled. NODROP and an opcode probe are mandatory; SINGLE_MMAP
+//! and EXT_ARG are optional.
 //! FAST_POLL and SUBMIT_STABLE are unnecessary for this lifetime contract. A finite
 //! blocking wait without EXT_ARG returns TimeoutUnsupported. Interrupted calls
 //! return to the owner rather than restarting a relative deadline.
@@ -35,10 +37,13 @@ pub const Cqe = abi.Cqe;
 pub const wake_token = std.math.maxInt(u64);
 pub const max_capacity: u32 = 32767;
 
+const cooperative_setup_flags = abi.setup_cqsize | abi.setup_coop_taskrun | abi.setup_taskrun_flag;
+const deferred_setup_flags = cooperative_setup_flags | abi.setup_single_issuer | abi.setup_defer_taskrun;
+
 /// The default permits serialized owner migration between OS threads. Opting in
 /// requires initialization, submission, polling, waiting, and destruction on one
 /// OS thread for the entire ring lifetime; only wake() may run on other threads.
-/// Older kernels may reject the optimization and retain conservative io_uring.
+/// Older kernels retry cooperative task work, then conservative io_uring on EINVAL.
 pub const Options = struct {
     same_thread: bool = false,
 };
@@ -851,7 +856,7 @@ const WaitSubmissionTestKernel = struct {
         minimum: u32,
         flags: u32,
     };
-    const Acceptance = enum { all, short_first, busy_first };
+    const Acceptance = enum { all, short_first, busy_first, interrupted_first };
 
     var sq_head: u32 = 0;
     var sq_tail: u32 = 0;
@@ -913,6 +918,7 @@ const WaitSubmissionTestKernel = struct {
         call_count += 1;
         if (enter_flags & abi.enter_getevents != 0) flags &= ~abi.sq_taskrun;
         if (acceptance == .busy_first and call_count == 1) return -16;
+        if (acceptance == .interrupted_first and call_count == 1) return -4;
 
         const accepted = if (acceptance == .short_first and call_count == 1)
             @min(submit, 1)
@@ -1010,6 +1016,27 @@ test "wait shared task work submission retries only the unaccepted suffix after 
     }
 }
 
+test "interrupted merged task work preserves published SQEs for the next drive" {
+    const Kernel = WaitSubmissionTestKernel;
+    Kernel.reset(true, false, .interrupted_first);
+    var ring = Kernel.makeRing();
+    try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 30 });
+
+    try std.testing.expectError(error.Interrupted, ring.wait(1000));
+    try std.testing.expectEqual(@as(usize, 1), Kernel.call_count);
+    try std.testing.expectEqual(abi.enter_getevents, Kernel.calls[0].flags);
+    try std.testing.expectEqual(@as(u32, 1), Kernel.sq_tail);
+    try std.testing.expectEqual(@as(u32, 0), Kernel.sq_head);
+    try std.testing.expectEqual(@as(u32, 1), ring.outstanding());
+
+    try std.testing.expect(try ring.wait(1000));
+    try std.testing.expectEqual(@as(usize, 2), Kernel.call_count);
+    try std.testing.expectEqual(@as(u32, 1), Kernel.calls[1].submit);
+    try std.testing.expectEqual(@as(u32, 1), Kernel.sq_head);
+    try std.testing.expectEqual(@as(u64, 30), (try ring.pop()).?.user_data);
+    try std.testing.expectEqual(@as(u32, 0), ring.outstanding());
+}
+
 test "wait preserves published SQEs when shared task work submission remains busy" {
     const Kernel = WaitSubmissionTestKernel;
     Kernel.reset(true, false, .busy_first);
@@ -1083,9 +1110,23 @@ test "wait without task work combines pending submission and blocking wait in on
 }
 
 test "Linux same-thread owner blocked in enter is woken from another thread" {
+    try testSameThreadWake(false);
+}
+
+test "Linux deferred owner blocked in enter is woken from another thread" {
+    try testSameThreadWake(true);
+}
+
+fn testSameThreadWake(require_deferred: bool) !void {
     if (comptime !is_supported) return error.SkipZigTest;
     var ring = try Ring.initLogicalWithOptions(std.testing.allocator, 1, .{ .same_thread = true });
     defer ring.deinit();
+    try std.testing.expect(ring.accepted_setup_flags == abi.setup_cqsize or
+        ring.accepted_setup_flags == cooperative_setup_flags or
+        ring.accepted_setup_flags == deferred_setup_flags);
+    if (require_deferred and ring.accepted_setup_flags != deferred_setup_flags) {
+        return error.SkipZigTest;
+    }
     if (!ring.supportsTimeout()) return error.SkipZigTest;
 
     const Observer = struct {
@@ -1160,21 +1201,19 @@ fn setupRing(
     parameters: *abi.Parameters,
     comptime setup: anytype,
 ) Error!isize {
-    parameters.* = std.mem.zeroes(abi.Parameters);
-    parameters.cq_entries = entries;
-    parameters.flags = abi.setup_cqsize | (if (options.same_thread)
-        abi.setup_coop_taskrun | abi.setup_taskrun_flag
-    else
-        @as(u32, 0));
-    var descriptor = setup(entries, parameters);
-    if (descriptor == -22 and options.same_thread) {
+    const tiers = [_]u32{ deferred_setup_flags, cooperative_setup_flags, abi.setup_cqsize };
+    const first: usize = if (options.same_thread) 0 else tiers.len - 1;
+    for (tiers[first..], first..) |flags, tier| {
         parameters.* = std.mem.zeroes(abi.Parameters);
         parameters.cq_entries = entries;
-        parameters.flags = abi.setup_cqsize;
-        descriptor = setup(entries, parameters);
+        parameters.flags = flags;
+        const descriptor = setup(entries, parameters);
+        if (descriptor >= 0) return descriptor;
+        if (descriptor != -22 or tier == tiers.len - 1) {
+            return setupError(@intCast(-descriptor));
+        }
     }
-    if (descriptor < 0) return setupError(@intCast(-descriptor));
-    return descriptor;
+    unreachable;
 }
 
 fn powerOfTwo(value: u32) bool {
@@ -1466,103 +1505,198 @@ test "capability errors remain distinct from descriptor and memory resource limi
     try std.testing.expectEqual(error.SystemResources, setupError(12));
 }
 
-test "setup opts into only cooperative taskrun and defaults to CQSIZE" {
-    const Fake = struct {
-        fn setup(entries: u32, parameters: *abi.Parameters) isize {
-            std.testing.expectEqual(@as(u32, 8), entries) catch return -999;
-            const expected: abi.Parameters = .{
-                .cq_entries = entries,
-                .flags = abi.setup_cqsize,
-            };
-            std.testing.expectEqualDeep(expected, parameters.*) catch return -999;
-            return 7;
-        }
-        fn cooperative(entries: u32, parameters: *abi.Parameters) isize {
-            const expected: abi.Parameters = .{
-                .cq_entries = entries,
-                .flags = abi.setup_cqsize | (1 << 8) | (1 << 9),
-            };
-            std.testing.expectEqualDeep(expected, parameters.*) catch return -999;
-            return 9;
-        }
-    };
-    var parameters: abi.Parameters = undefined;
-    try std.testing.expectEqual(@as(isize, 7), try setupRing(8, .{}, &parameters, Fake.setup));
-    try std.testing.expectEqual(
-        @as(isize, 9),
-        try setupRing(8, .{ .same_thread = true }, &parameters, Fake.cooperative),
-    );
-    try std.testing.expectEqual(@as(u32, 8 | 256 | 512), parameters.flags);
-}
-
-test "optional setup EINVAL retries a completely cleared conservative parameter record" {
+test "setup negotiates deferred cooperative and conservative tiers with clean parameters" {
     const Fake = struct {
         var calls: usize = 0;
-        fn setup(entries: u32, parameters: *abi.Parameters) isize {
-            calls += 1;
-            if (calls == 1) {
-                std.testing.expectEqual(
-                    abi.setup_cqsize | abi.setup_coop_taskrun | abi.setup_taskrun_flag,
-                    parameters.flags,
-                ) catch return -999;
-                // Simulate kernel-written output even on the rejected attempt.
-                @memset(std.mem.asBytes(parameters), 0xa5);
-                return -22;
-            }
-            if (calls != 2) return -999;
-            const expected: abi.Parameters = .{
-                .cq_entries = entries,
-                .flags = abi.setup_cqsize,
-            };
-            std.testing.expectEqualDeep(expected, parameters.*) catch return -999;
-            return 11;
-        }
-    };
-    Fake.calls = 0;
-    var parameters: abi.Parameters = undefined;
-    try std.testing.expectEqual(
-        @as(isize, 11),
-        try setupRing(8, .{ .same_thread = true }, &parameters, Fake.setup),
-    );
-    try std.testing.expectEqual(@as(usize, 2), Fake.calls);
-    try std.testing.expectEqual(abi.setup_cqsize, parameters.flags);
-}
+        var accepted_tier: usize = 0;
 
-test "optional setup never retries policy unsupported syscall or resource failures" {
-    const Fake = struct {
-        var calls: usize = 0;
-        var result: isize = 0;
-        fn setup(_: u32, _: *abi.Parameters) isize {
+        fn setup(entries: u32, parameters: *abi.Parameters) isize {
+            const tiers = [_]u32{
+                // Check the project-owned UAPI bits independently of their declarations.
+                (1 << 3) | (1 << 8) | (1 << 9) | (1 << 12) | (1 << 13),
+                (1 << 3) | (1 << 8) | (1 << 9),
+                1 << 3,
+            };
+            if (calls >= tiers.len or entries != 8) return -999;
+            const expected: abi.Parameters = .{ .cq_entries = entries, .flags = tiers[calls] };
+            std.testing.expectEqualDeep(expected, parameters.*) catch return -999;
+            const tier = calls;
             calls += 1;
-            return result;
+            if (tier == accepted_tier) return 11;
+            // A failed setup may overwrite every output field, even cq_entries.
+            @memset(std.mem.asBytes(parameters), 0xa5);
+            return -22;
         }
     };
-    var parameters: abi.Parameters = undefined;
-    for ([_]isize{ -1, -13, -38, -12, -24 }) |result| {
+    const tiers = [_]u32{ deferred_setup_flags, cooperative_setup_flags, abi.setup_cqsize };
+    for (tiers, 0..) |flags, tier| {
         Fake.calls = 0;
-        Fake.result = result;
-        try std.testing.expectError(
-            setupError(@intCast(-result)),
-            setupRing(8, .{ .same_thread = true }, &parameters, Fake.setup),
+        Fake.accepted_tier = tier;
+        var parameters: abi.Parameters = undefined;
+        try std.testing.expectEqual(
+            @as(isize, 11),
+            try setupRing(8, .{ .same_thread = true }, &parameters, Fake.setup),
         );
-        try std.testing.expectEqual(@as(usize, 1), Fake.calls);
+        try std.testing.expectEqual(tier + 1, Fake.calls);
+        try std.testing.expectEqual(flags, parameters.flags);
+    }
+}
+
+test "setup propagates every tier failure except EINVAL without retry" {
+    const Fake = struct {
+        var calls: usize = 0;
+        var failed_tier: usize = 0;
+        var result: isize = 0;
+
+        fn setup(_: u32, _: *abi.Parameters) isize {
+            const tier = calls;
+            calls += 1;
+            return if (tier < failed_tier) -22 else result;
+        }
+    };
+    var parameters: abi.Parameters = undefined;
+    for (0..3) |tier| {
+        for ([_]isize{ -1, -4, -13, -38, -12, -24, -16 }) |result| {
+            Fake.calls = 0;
+            Fake.failed_tier = tier;
+            Fake.result = result;
+            try std.testing.expectError(
+                setupError(@intCast(-result)),
+                setupRing(8, .{ .same_thread = true }, &parameters, Fake.setup),
+            );
+            try std.testing.expectEqual(tier + 1, Fake.calls);
+        }
     }
     Fake.calls = 0;
+    Fake.failed_tier = 0;
     Fake.result = -22;
     try std.testing.expectError(
         error.BackendUnavailable,
-        setupRing(8, .{}, &parameters, Fake.setup),
+        setupRing(8, .{ .same_thread = true }, &parameters, Fake.setup),
     );
-    try std.testing.expectEqual(@as(usize, 1), Fake.calls);
+    try std.testing.expectEqual(@as(usize, 3), Fake.calls);
+}
+
+test "default setup uses only CQSIZE and never retries" {
+    const Fake = struct {
+        var calls: usize = 0;
+        var result: isize = 0;
+
+        fn setup(entries: u32, parameters: *abi.Parameters) isize {
+            calls += 1;
+            const expected: abi.Parameters = .{ .cq_entries = entries, .flags = 1 << 3 };
+            std.testing.expectEqualDeep(expected, parameters.*) catch return -999;
+            return result;
+        }
+    };
+    for ([_]isize{ 7, -22, -1, -4, -13, -38, -12, -24, -16 }) |result| {
+        Fake.calls = 0;
+        Fake.result = result;
+        var parameters: abi.Parameters = undefined;
+        if (result >= 0) {
+            try std.testing.expectEqual(result, try setupRing(8, .{}, &parameters, Fake.setup));
+        } else {
+            try std.testing.expectError(
+                setupError(@intCast(-result)),
+                setupRing(8, .{}, &parameters, Fake.setup),
+            );
+        }
+        try std.testing.expectEqual(@as(usize, 1), Fake.calls);
+    }
+}
+
+test "Linux deferred socket completions progress through flush pop and zero polling" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const syscalls = @import("linux_abi.zig");
+    var ring = try Ring.initLogicalWithOptions(std.testing.allocator, 2, .{ .same_thread = true });
+    defer ring.deinit();
+    try std.testing.expect(ring.accepted_setup_flags == abi.setup_cqsize or
+        ring.accepted_setup_flags == cooperative_setup_flags or
+        ring.accepted_setup_flags == deferred_setup_flags);
+    if (ring.accepted_setup_flags != deferred_setup_flags) return error.SkipZigTest;
+
+    var pair: [2]linux.fd_t = undefined;
+    const result = linux.socketpair(
+        linux.AF.UNIX,
+        linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
+        0,
+        &pair,
+    );
+    try std.testing.expectEqual(@as(i32, 0), syscalls.errno(@bitCast(result)));
+    defer _ = linux.close(pair[0]);
+    defer _ = linux.close(pair[1]);
+    var buffer: [1]u8 = undefined;
+    const deadline = (try NativeRing.waitClockNs()) + 5 * std.time.ns_per_s;
+    for ([_]bool{ false, true }) |flush_first| {
+        try ring.enqueue(.{
+            .opcode = abi.op_recv,
+            .fd = pair[0],
+            .address = @intFromPtr(&buffer),
+            .length = buffer.len,
+            .priority = abi.recvsend_poll_first,
+            .user_data = 20,
+        });
+        try ring.flush();
+        try std.testing.expectEqual(@as(?Cqe, null), try ring.pop());
+        try std.testing.expectEqual(@as(u32, 1), ring.outstanding());
+
+        // Deliver after RECV is published and observed pending. The writer does
+        // not enter the ring. Check pop-only progress as well as explicit flush.
+        try std.testing.expectEqual(@as(usize, 1), linux.write(pair[1], "d", 1));
+        while (true) {
+            if (flush_first) try ring.flush();
+            if (try ring.pop()) |completion| {
+                try std.testing.expectEqual(@as(u64, 20), completion.user_data);
+                try std.testing.expectEqual(@as(i32, 1), completion.result);
+                try std.testing.expectEqual(@as(u8, 'd'), buffer[0]);
+                break;
+            }
+            if (try NativeRing.waitClockNs() >= deadline) return error.TestTimeout;
+        }
+        try std.testing.expectEqual(@as(u32, 0), ring.outstanding());
+    }
+
+    try ring.enqueue(.{
+        .opcode = abi.op_recv,
+        .fd = pair[0],
+        .address = @intFromPtr(&buffer),
+        .length = buffer.len,
+        .priority = abi.recvsend_poll_first,
+        .user_data = 21,
+    });
+    try ring.flush();
+    try std.testing.expectEqual(@as(?Cqe, null), try ring.pop());
+    try ring.enqueue(.{ .opcode = abi.op_async_cancel, .address = 21, .user_data = 22 });
+    var target_retired = false;
+    var cancel_retired = false;
+    while (!target_retired or !cancel_retired) {
+        _ = try ring.wait(0);
+        while (try ring.pop()) |completion| {
+            if (completion.user_data == 21) {
+                try std.testing.expect(!target_retired);
+                try std.testing.expectEqual(@as(i32, -125), completion.result);
+                target_retired = true;
+            } else {
+                try std.testing.expectEqual(@as(u64, 22), completion.user_data);
+                try std.testing.expect(!cancel_retired);
+                try std.testing.expectEqual(@as(i32, 0), completion.result);
+                cancel_retired = true;
+            }
+        }
+        if (try NativeRing.waitClockNs() >= deadline) return error.TestTimeout;
+    }
+    try std.testing.expectEqual(@as(u32, 0), ring.outstanding());
+    try std.testing.expect(!try ring.wait(0));
 }
 
 test "Linux same-thread zero polls progress wake taskwork and preserve old CQEs with new SQEs" {
     if (comptime !is_supported) return error.SkipZigTest;
     var ring = try Ring.initLogicalWithOptions(std.testing.allocator, 4, .{ .same_thread = true });
     defer ring.deinit();
-    const optional = abi.setup_coop_taskrun | abi.setup_taskrun_flag;
     try std.testing.expect(ring.accepted_setup_flags == abi.setup_cqsize or
-        ring.accepted_setup_flags == abi.setup_cqsize | optional);
+        ring.accepted_setup_flags == cooperative_setup_flags or
+        ring.accepted_setup_flags == deferred_setup_flags);
     try std.testing.expect(!try ring.wait(0));
     try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 100 });
     const limit = (try NativeRing.waitClockNs()) + 5 * std.time.ns_per_s;

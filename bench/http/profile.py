@@ -96,11 +96,13 @@ def control_recording(process, control_fd: int, ack_fd: int, action: str) -> byt
 
 
 def collect(perf: str, binary: Path, loadgen: Path, directory: Path, result: dict) -> None:
+    connections = result.get("connections", 64)
+    result.update({"workload": "plain", "connections": connections, "pipeline": 1})
     server_cpu, client_cpus, layout = benchmark.cpu_layout()
     os.sched_setaffinity(0, client_cpus)
     result.update({"server_cpu": server_cpu, "loadgen_cpus": client_cpus, "cpu_layout": layout})
     with benchmark.server(binary, "mox", server_cpu, directory) as server:
-        warmup = benchmark.load(loadgen, client_cpus, directory, "warmup", "plain", 64, 1, 2)
+        warmup = benchmark.load(loadgen, client_cpus, directory, "warmup", "plain", connections, 1, 2)
         (directory / "warmup.json").write_text(json.dumps(warmup, indent=2))
         require_valid_load(warmup, 2)
         result["target_before"] = verify_target(server.pid, binary, server_cpu)
@@ -136,7 +138,7 @@ def collect(perf: str, binary: Path, loadgen: Path, directory: Path, result: dic
                     process, control_write, ack_read, "enable"
                 ).hex()
                 measured = benchmark.load(
-                    loadgen, client_cpus, directory, "profile-load", "plain", 64, 1, 10
+                    loadgen, client_cpus, directory, "profile-load", "plain", connections, 1, 10
                 )
                 result["load"] = measured
                 (directory / "profile-load.json").write_text(json.dumps(measured, indent=2))
@@ -208,7 +210,8 @@ def write_summary(directory: Path, result: dict) -> None:
         f"Status: **{'PASS' if result['success'] else 'FAIL'}**",
         "",
         "This is an instrumented MOX-only run, excluded from performance acceptance.",
-        "The unchanged ReleaseFast binary serves plain HTTP with 64 connections / pipeline 1",
+        "The unchanged ReleaseFast binary serves plain HTTP with "
+        f"{result.get('connections', 64)} connections / pipeline 1",
         "for 10 seconds under response validation. Sampling uses cpu-clock at 199 Hz and",
         "DWARF stacks (8192 bytes). Profiling overhead invalidates throughput comparisons.",
         "See profile/perf-report.txt, perf.data, profile.json and recorder/traffic logs.",
@@ -232,6 +235,7 @@ def main() -> int:
     parser.add_argument(
         "--perf", help="Explicit perf executable instead of system/package discovery"
     )
+    parser.add_argument("--connections", type=int, choices=(1, 64), default=64)
     args = parser.parse_args()
     if os.environ.get("GITHUB_ACTIONS") != "true" or not os.environ.get("GITHUB_RUN_ID"):
         parser.error("CPU profiling is restricted to GitHub Actions")
@@ -244,6 +248,7 @@ def main() -> int:
         "github_run_id": os.environ["GITHUB_RUN_ID"],
         "github_sha": os.environ.get("GITHUB_SHA"),
         "build_configuration": "unchanged ReleaseFast -Dcpu=baseline",
+        "connections": args.connections,
         "setup_outcome": os.environ.get("PROFILE_SETUP_OUTCOME"),
     }
     try:

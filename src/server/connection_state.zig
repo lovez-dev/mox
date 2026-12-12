@@ -46,6 +46,7 @@ pub const ResponseBatch = struct {
     pub const max_bytes = 64 * 1024;
 
     pub const Entry = struct {
+        /// When inactive, only observation.active is initialized and may be read.
         observation: Observation,
         admitted: bool,
     };
@@ -60,7 +61,8 @@ pub const RequestState = struct {
     arena: std.heap.ArenaAllocator,
     request: ?http.Request = null,
     params: context_types.Params = .{},
-    entry: ?routing.Entry = null,
+    /// Borrows immutable router storage; the server retires requests before Router.deinit.
+    entry: ?*const routing.Entry = null,
     body_state: ?*anyopaque = null,
     body_initialized: bool = false,
     body_stream_complete: bool = false,

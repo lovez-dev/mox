@@ -42,8 +42,9 @@ pub const Options = struct {
     /// Physical SQ/CQ depth is capped independently and does not limit sockets.
     max_operations: usize = 4096,
     event_batch: usize = 128,
-    /// Opt in to COOP_TASKRUN when supported. All calls except wake() must
-    /// remain on the initializing OS thread through deinit; no owner migration.
+    /// Opt in to deferred single-issuer task work, with cooperative/conservative
+    /// setup retries on unsupported flags. All calls except wake() must remain
+    /// on the initializing OS thread through deinit; no owner migration.
     same_thread: bool = false,
 };
 pub const Error = tcp.Error || uring.Error || error{
@@ -978,6 +979,14 @@ test "uring finite waits publish pending reads without releasing borrowed storag
 }
 
 test "uring same-thread zero polling drives socket read cancellation wake and finite waits" {
+    try testSameThreadSockets(false);
+}
+
+test "uring deferred task work drives delayed socket completion cancellation and zero polls" {
+    try testSameThreadSockets(true);
+}
+
+fn testSameThreadSockets(require_deferred: bool) !void {
     if (comptime !is_supported) return error.SkipZigTest;
     var loop = try Loop.init(std.testing.allocator, .{
         .max_sockets = 3,
@@ -985,14 +994,22 @@ test "uring same-thread zero polling drives socket read cancellation wake and fi
         .same_thread = true,
     });
     defer loop.deinit() catch unreachable;
+    const cooperative = abi.setup_cqsize | abi.setup_coop_taskrun | abi.setup_taskrun_flag;
+    const deferred = cooperative | abi.setup_single_issuer | abi.setup_defer_taskrun;
+    try std.testing.expect(loop.ring.accepted_setup_flags == abi.setup_cqsize or
+        loop.ring.accepted_setup_flags == cooperative or loop.ring.accepted_setup_flags == deferred);
+    if (require_deferred and loop.ring.accepted_setup_flags != deferred) return error.SkipZigTest;
     const pair = try connectedPair(&loop);
     defer loop.close(pair.listener) catch unreachable;
     defer loop.close(pair.client) catch unreachable;
     defer loop.close(pair.server) catch unreachable;
     try std.testing.expect(loop.options.same_thread);
+    try std.testing.expectEqual(@as(?uring.Cqe, null), try loop.ring.pop());
 
     var buffer: [1]u8 = undefined;
     const read = try loop.submitRead(pair.server, &buffer, 71);
+    try loop.ring.flush();
+    try std.testing.expectEqual(@as(?uring.Cqe, null), try loop.ring.pop());
     try std.testing.expectEqual(@as(usize, 0), try loop.runOnce(1_000_000));
     try std.testing.expectError(error.InvalidHandle, loop.release(read));
     const write = try loop.submitWrite(pair.client, "c", 72);
@@ -1020,6 +1037,7 @@ test "uring same-thread zero polling drives socket read cancellation wake and fi
 
     const canceled = try loop.submitRead(pair.server, &buffer, 73);
     _ = try loop.runOnce(0);
+    try loop.ring.flush();
     try loop.cancel(canceled);
     var retired = false;
     while (!retired) {

@@ -37,6 +37,9 @@ Caddy, nginx or a load balancer; the server itself listens for HTTP. HTTP/2 and 
 can terminate at that proxy. Configure CORS and authentication explicitly for your app.
 Database drivers, ORM, durable sessions and user/account policy remain application concerns.
 
+Static files currently send complete files only. Conditional requests (`If-None-Match`,
+`If-Modified-Since`) and byte ranges (`Range`) are not implemented.
+
 Upstream proxy routes currently use numeric IP endpoints and buffer complete requests and
 responses within configured limits. They do not provide upstream SSE pass-through, a
 connection pool or DNS discovery. Outbound proxy mode is not an unrestricted forward proxy.

@@ -31,6 +31,7 @@ pub const Observation = struct {
     }
 
     pub fn identify(self: *Observation, method: std.http.Method, path: []const u8) void {
+        if (!self.active) return;
         self.method = @tagName(method);
         self.path_len = @min(path.len, self.path.len);
         @memcpy(self.path[0..self.path_len], path[0..self.path_len]);
@@ -93,6 +94,24 @@ fn writeAccessLog(writer: *std.Io.Writer, event: config_types.RequestEvent) !voi
         .completed = event.completed,
         .error_name = event.error_name,
     }, .{ .emit_null_optional_fields = true }, writer);
+}
+
+test "inactive observations do not identify requests or emit events" {
+    var obs: Observation = .{ .path = @splat('x') };
+    obs.identify(.POST, "/disabled");
+    try std.testing.expectEqualStrings("", obs.method);
+    try std.testing.expectEqual(@as(usize, 0), obs.path_len);
+    try std.testing.expectEqual(@as(u8, 'x'), obs.path[0]);
+    try std.testing.expectEqual(null, obs.finish(100, true));
+    try std.testing.expectEqual(null, obs.finish(101, false));
+
+    // Deadline-only observations remain active even without a metrics collector.
+    obs.start(102, null);
+    obs.identify(.GET, "/enabled");
+    const event = obs.finish(103, true).?;
+    try std.testing.expectEqualStrings("GET", event.method);
+    try std.testing.expectEqualStrings("/enabled", event.path);
+    try std.testing.expectEqual(@as(u64, 1), event.duration_ms);
 }
 
 test "observation owns path and finishes once" {
