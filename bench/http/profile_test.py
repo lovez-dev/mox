@@ -111,6 +111,67 @@ class ProfileTests(unittest.TestCase):
         write.assert_called_once_with(10, b"enable\n")
         read.assert_not_called()
 
+    def test_accepts_newline_and_nul_terminated_fragmented_ack_frames(self):
+        for frames in (b"ack\nack\n", b"ack\n\0ack\n\0"):
+            with self.subTest(frames=frames):
+                control_read, control_write = os.pipe()
+                ack_read, ack_write = os.pipe()
+                process = Mock()
+                process.poll.return_value = None
+                try:
+                    os.write(ack_write, frames)
+                    with patch.object(
+                        PROFILE.select, "select", return_value=([ack_read], [], [])
+                    ):
+                        first = PROFILE.control_recording(
+                            process, control_write, ack_read, "enable"
+                        )
+                        second = PROFILE.control_recording(
+                            process, control_write, ack_read, "disable"
+                        )
+                    self.assertEqual(first, b"ack\n")
+                    self.assertEqual(second, b"\0ack\n" if b"\0" in frames else b"ack\n")
+                    self.assertEqual(os.read(control_read, 64), b"enable\ndisable\n")
+                finally:
+                    for descriptor in (control_read, control_write, ack_read, ack_write):
+                        os.close(descriptor)
+
+    def test_rejects_malformed_eof_and_incomplete_acknowledgements(self):
+        for chunks in ((b"a", b"c", b"k", b""), (b"a", b"c", b"k", b"!"), (b"",)):
+            with self.subTest(chunks=chunks):
+                process = Mock()
+                process.poll.return_value = None
+                with (
+                    patch.object(PROFILE.os, "write"),
+                    patch.object(PROFILE.select, "select", return_value=([11], [], [])),
+                    patch.object(PROFILE.os, "read", side_effect=chunks),
+                    self.assertRaisesRegex(RuntimeError, "did not acknowledge"),
+                ):
+                    PROFILE.control_recording(process, 10, 11, "enable")
+
+    def test_partial_acknowledgement_uses_a_single_deadline(self):
+        process = Mock()
+        process.poll.return_value = None
+        with (
+            patch.object(PROFILE.os, "write"),
+            patch.object(PROFILE.time, "monotonic", side_effect=[0, 0, 0, 4, 4, 5]),
+            patch.object(PROFILE.select, "select", return_value=([11], [], [])) as select_ack,
+            patch.object(PROFILE.os, "read", side_effect=[b"a", b"c"]),
+            self.assertRaisesRegex(RuntimeError, "did not acknowledge"),
+        ):
+            PROFILE.control_recording(process, 10, 11, "enable")
+        self.assertEqual([call.args[-1] for call in select_ack.call_args_list], [5, 1])
+
+    def test_exited_recorder_cannot_acknowledge_enable(self):
+        process = Mock(returncode=1)
+        process.poll.return_value = 1
+        with (
+            patch.object(PROFILE.os, "write") as write,
+            self.assertRaisesRegex(RuntimeError, "perf exited before enable"),
+        ):
+            PROFILE.control_recording(process, 10, 11, "enable")
+        write.assert_not_called()
+
     def test_failed_response_validation_stops_recorder_and_releases_server(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -129,7 +190,7 @@ class ProfileTests(unittest.TestCase):
                 ]),
                 patch.object(PROFILE, "verify_target", return_value={}),
                 patch.object(PROFILE.subprocess, "Popen", return_value=recorder),
-                patch.object(PROFILE, "control_recording"),
+                patch.object(PROFILE, "control_recording", return_value=b"ack\n"),
                 self.assertRaisesRegex(RuntimeError, "response/duration validation"),
             ):
                 PROFILE.collect("perf", Path("mox"), Path("loadgen"), directory, {})
@@ -138,6 +199,84 @@ class ProfileTests(unittest.TestCase):
             server_context.__exit__.assert_called_once()
             measured = json.loads((directory / "profile-load.json").read_text())
             self.assertEqual(measured["errors"], 1)
+
+    def test_control_pipes_remain_open_until_recorder_is_reaped_on_every_exit_path(self):
+        for outcome in ("success", "handshake", "traffic", "flush_timeout", "spawn"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                descriptors = []
+                pipe = os.pipe
+                events = []
+                recorder = Mock()
+                recorder.poll.return_value = None
+
+                def open_pipe():
+                    pair = pipe()
+                    descriptors.extend(pair)
+                    return pair
+
+                def acknowledge(process, control_fd, ack_fd, action):
+                    events.append(action)
+                    if outcome == "handshake":
+                        raise RuntimeError("perf did not acknowledge enable")
+                    return b"ack\n"
+
+                def traffic(*args):
+                    stage = args[3]
+                    events.append(stage)
+                    if stage == "warmup":
+                        return valid_load(2)
+                    return {**valid_load(), "errors": int(outcome == "traffic")}
+
+                def reap(timeout):
+                    # A closed control descriptor could send POLLHUP before perf flushes.
+                    for descriptor in descriptors:
+                        os.fstat(descriptor)
+                    events.append("reap")
+                    if outcome == "flush_timeout" and timeout == 10:
+                        raise PROFILE.subprocess.TimeoutExpired("perf", timeout)
+                    return 0
+
+                recorder.wait.side_effect = reap
+                with (
+                    patch.object(PROFILE.benchmark, "cpu_layout", return_value=(2, [3], [])),
+                    patch.object(PROFILE.os, "sched_setaffinity", create=True),
+                    patch.object(PROFILE.os, "pipe", side_effect=open_pipe),
+                    patch.object(
+                        PROFILE.benchmark, "server",
+                        return_value=contextlib.nullcontext(Mock(pid=4321)),
+                    ),
+                    patch.object(PROFILE.benchmark, "load", side_effect=traffic),
+                    patch.object(PROFILE, "verify_target", return_value={}),
+                    patch.object(PROFILE, "control_recording", side_effect=acknowledge),
+                    patch.object(
+                        PROFILE.subprocess, "Popen", return_value=recorder,
+                        side_effect=OSError("spawn failed") if outcome == "spawn" else None,
+                    ),
+                    patch.object(PROFILE.benchmark, "command", return_value={
+                        "exit_code": 0, "stdout": "# Samples: 12 of event 'cpu-clock'\n",
+                        "stderr": "", "command": ["perf", "report"],
+                    }),
+                ):
+                    if outcome == "success":
+                        result = {}
+                        PROFILE.collect("perf", Path("mox"), Path("loadgen"), directory, result)
+                        self.assertEqual(
+                            events, ["warmup", "enable", "profile-load", "disable", "reap"]
+                        )
+                        self.assertEqual(result["control_acknowledgements"], {
+                            "enable": "61636b0a", "disable": "61636b0a",
+                        })
+                    else:
+                        with self.assertRaises((RuntimeError, OSError)):
+                            PROFILE.collect("perf", Path("mox"), Path("loadgen"), directory, {})
+                    if outcome in ("handshake", "spawn"):
+                        self.assertNotIn("profile-load", events)
+                    if outcome == "flush_timeout":
+                        recorder.kill.assert_called_once()
+                    for descriptor in descriptors:
+                        with self.assertRaises(OSError):
+                            os.fstat(descriptor)
 
     def test_profile_attaches_only_to_verified_pid_and_keeps_samples_separate(self):
         for report_text, succeeds in (("# Samples: 1K of event 'cpu-clock'\n", True),
@@ -160,7 +299,7 @@ class ProfileTests(unittest.TestCase):
                     ) as load,
                     patch.object(PROFILE, "verify_target", return_value={}) as verify,
                     patch.object(PROFILE.subprocess, "Popen", return_value=recorder) as popen,
-                    patch.object(PROFILE, "control_recording") as control,
+                    patch.object(PROFILE, "control_recording", return_value=b"ack\n") as control,
                     patch.object(PROFILE.benchmark, "command", return_value={
                         "exit_code": 0, "stdout": report_text, "stderr": "",
                         "command": ["perf", "report"],

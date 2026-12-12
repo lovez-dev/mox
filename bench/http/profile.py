@@ -18,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import run as benchmark
@@ -66,14 +67,32 @@ def verify_target(pid: int, binary: Path, cpu: int) -> dict:
     return state
 
 
-def control_recording(process, control_fd: int, ack_fd: int, action: str) -> None:
-    """Perf acknowledges attachment before validated traffic can begin."""
+def control_recording(process, control_fd: int, ack_fd: int, action: str) -> bytes:
+    """Require a real ACK frame, accepting perf versions with a trailing NUL."""
     if process.poll() is not None:
         raise RuntimeError(f"perf exited before {action}: {process.returncode}")
     os.write(control_fd, f"{action}\n".encode())
-    readable, _, _ = select.select([ack_fd], [], [], 5)
-    if not readable or os.read(ack_fd, 64).strip() != b"ack":
-        raise RuntimeError(f"perf did not acknowledge {action}; inspect perf-record.stderr.log")
+    deadline = time.monotonic() + 5
+    acknowledgement = bytearray()
+    while time.monotonic() < deadline:
+        readable, _, _ = select.select([ack_fd], [], [], max(0, deadline - time.monotonic()))
+        if not readable:
+            break
+        chunk = os.read(ack_fd, 1)
+        if not chunk:
+            break
+        acknowledgement.extend(chunk)
+        # Read only through the newline: some perf versions append a NUL,
+        # which may arrive separately and prefix the next command's ACK.
+        frame = bytes(acknowledgement).removeprefix(b"\0")
+        if frame == b"ack\n":
+            return bytes(acknowledgement)
+        if not b"ack\n".startswith(frame):
+            break
+    raise RuntimeError(
+        f"perf did not acknowledge {action} (received {bytes(acknowledgement)!r}); "
+        "inspect perf-record.stderr.log"
+    )
 
 
 def collect(perf: str, binary: Path, loadgen: Path, directory: Path, result: dict) -> None:
@@ -110,7 +129,10 @@ def collect(perf: str, binary: Path, loadgen: Path, directory: Path, result: dic
                     pass_fds=(control_read, ack_write),
                     start_new_session=True,
                 )
-                control_recording(process, control_write, ack_read, "enable")
+                result["control_acknowledgements"] = {}
+                result["control_acknowledgements"]["enable"] = control_recording(
+                    process, control_write, ack_read, "enable"
+                ).hex()
                 measured = benchmark.load(
                     loadgen, client_cpus, directory, "profile-load", "plain", 64, 1, 10
                 )
@@ -118,19 +140,28 @@ def collect(perf: str, binary: Path, loadgen: Path, directory: Path, result: dic
                 (directory / "profile-load.json").write_text(json.dumps(measured, indent=2))
                 require_valid_load(measured, 10)
                 result["target_after"] = verify_target(server.pid, binary, server_cpu)
-                control_recording(process, control_write, ack_read, "disable")
+                result["control_acknowledgements"]["disable"] = control_recording(
+                    process, control_write, ack_read, "disable"
+                ).hex()
             finally:
-                for descriptor in (control_read, control_write, ack_read, ack_write):
-                    os.close(descriptor)
-                if process is not None:
-                    if process.poll() is None:
-                        process.send_signal(signal.SIGINT)
-                    try:
-                        result["record_exit_code"] = process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
-                        raise RuntimeError("perf failed to flush the CPU profile after SIGINT")
+                try:
+                    if process is not None:
+                        # Keep the control pipe open through recorder exit. Closing it first
+                        # sends POLLHUP, which some perf versions mishandle during teardown.
+                        if process.poll() is None:
+                            try:
+                                process.send_signal(signal.SIGINT)
+                            except ProcessLookupError:
+                                pass
+                        try:
+                            result["record_exit_code"] = process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=5)
+                            raise RuntimeError("perf failed to flush the CPU profile after SIGINT")
+                finally:
+                    for descriptor in (control_read, control_write, ack_read, ack_write):
+                        os.close(descriptor)
         if result["record_exit_code"] != 0:
             raise RuntimeError(f"perf record failed: {result['record_exit_code']}")
 
