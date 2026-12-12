@@ -1,6 +1,7 @@
 //! Completion-driven connections; buffers survive all operation and close results.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io = @import("mox_io");
 const diagnostics = @import("../diagnostics.zig");
 
@@ -90,6 +91,9 @@ fn loopOptions(config: config_types.Config) !t.Options {
     // HTTP server policy, not a general-purpose I/O capacity formula.
     return .{
         .backend = config.backend,
+        // The private server loop is initialized, driven, and destroyed by run()
+        // on one OS thread. Executor workers only use its cross-thread wake().
+        .uring_same_thread = builtin.os.tag == .linux,
         .executor = config.executor,
         .operations = try std.math.add(u32, try std.math.mul(u32, count, 4), 16),
         .resources = try std.math.add(u32, try std.math.mul(u32, count, 3), 1),

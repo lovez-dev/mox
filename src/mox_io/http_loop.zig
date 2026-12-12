@@ -88,12 +88,16 @@ pub const Loop = struct {
         }
         const capacity = try protocol.workerCapacity(options.operations, options.resources);
         self.* = .{ .allocator = allocator, .ordinary_capacity = options.operations };
+        var native_options: native.Options = .{
+            .max_sockets = options.resources,
+            .max_operations = options.operations,
+            .event_batch = @min(options.events, 64),
+        };
+        if (comptime builtin.os.tag == .linux) {
+            native_options.same_thread = options.uring_same_thread;
+        }
         self.runtime = core.IoRuntime.init(allocator, .{
-            .io = .{
-                .max_sockets = options.resources,
-                .max_operations = options.operations,
-                .event_batch = @min(options.events, 64),
-            },
+            .io = native_options,
             .ready_capacity = 1,
         }) catch |err| return mapError(err);
         errdefer self.runtime.deinit() catch unreachable;
@@ -1426,4 +1430,22 @@ test "adapter connect submission failure leaves the stream available for retry" 
     try loop.close(client, .{});
     try loop.close(listener, .{});
     for (0..2) |_| try (try nextResult(&loop)).check();
+}
+
+test "adapter scopes same-thread io_uring setup to Linux and preserves default migration" {
+    try std.testing.expect(!@as(t.Options, .{}).uring_same_thread);
+    for ([_]bool{ false, true }) |same_thread| {
+        var loop: Loop = undefined;
+        try loop.init(std.testing.allocator, .{
+            .operations = 2,
+            .resources = 2,
+            .uring_same_thread = same_thread,
+        });
+        defer loop.deinit() catch unreachable;
+        if (comptime builtin.os.tag == .linux) {
+            try std.testing.expectEqual(same_thread, loop.runtime.loop.options.same_thread);
+        }
+        var output: [1]t.Completion = undefined;
+        try std.testing.expectEqual(@as(usize, 0), try loop.poll(&output, .none));
+    }
 }

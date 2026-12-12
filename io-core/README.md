@@ -39,6 +39,13 @@ may race with success. Drain `takeCompleted()` and call `release(id)` for every 
 cancellation and failure. Close every listener/stream and cancel private pending connects before
 `deinit`. Raw `runOnce(timeout_ns)` limits the poll wait; it does not set an operation deadline.
 
+Linux callers can opt into `Options.same_thread` (`IoRuntime.Options.io.same_thread`) when
+initialization, submission, driving and destruction stay on one OS thread; only `wake()` may
+run elsewhere. This requests cooperative task work with explicit nonblocking progress.
+Kernels rejecting those setup flags retry conservative io_uring, with no epoll fallback.
+The default remains portable between serialized owner threads. The HTTP server's private loop
+uses the same-thread contract.
+
 ## Native runtime and deadlines
 
 `mox.IoRuntime` owns a native TCP loop, a deadline heap and a bounded FIFO task scheduler.

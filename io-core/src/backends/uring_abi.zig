@@ -90,6 +90,10 @@ pub const op_send: u8 = 26;
 pub const op_recv: u8 = 27;
 
 pub const setup_cqsize: u32 = 1 << 3;
+pub const setup_coop_taskrun: u32 = 1 << 8;
+pub const setup_taskrun_flag: u32 = 1 << 9;
+pub const sq_cq_overflow: u32 = 1 << 1;
+pub const sq_taskrun: u32 = 1 << 2;
 pub const feature_single_mmap: u32 = 1 << 0;
 pub const feature_nodrop: u32 = 1 << 1;
 pub const feature_ext_arg: u32 = 1 << 8;

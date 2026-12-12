@@ -39,6 +39,9 @@ pub const Options = struct {
     /// Physical SQ/CQ depth is capped independently and does not limit sockets.
     max_operations: usize = 4096,
     event_batch: usize = 128,
+    /// Opt in to COOP_TASKRUN when supported. All calls except wake() must
+    /// remain on the initializing OS thread through deinit; no owner migration.
+    same_thread: bool = false,
 };
 pub const Error = tcp.Error || uring.Error || error{
     CapacityExceeded,
@@ -175,7 +178,11 @@ const UringLoop = if (is_supported) struct {
         // Reserve logical target + cancel capacity even beyond physical ring
         // depth. SQ staging flushes as needed; retained CQEs never free logical
         // capacity until popped, so cancelling every live operation remains safe.
-        var ring = try uring.Ring.initLogical(allocator, @intCast(options.max_operations * 2));
+        var ring = try uring.Ring.initLogicalWithOptions(
+            allocator,
+            @intCast(options.max_operations * 2),
+            .{ .same_thread = options.same_thread },
+        );
         errdefer ring.deinit();
         if (!ring.supportsTimeout()) return error.TimeoutUnsupported;
         return .{
@@ -768,6 +775,68 @@ test "uring finite waits publish pending reads without releasing borrowed storag
     try std.testing.expectEqual(Result.cancelled, completion.result);
     try std.testing.expectEqual(@as(u32, 0), loop.ring.outstanding());
     try loop.release(id);
+}
+
+test "uring same-thread zero polling drives socket read cancellation wake and finite waits" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    var loop = try Loop.init(std.testing.allocator, .{
+        .max_sockets = 3,
+        .max_operations = 2,
+        .same_thread = true,
+    });
+    defer loop.deinit() catch unreachable;
+    const pair = try connectedPair(&loop);
+    defer loop.close(pair.listener) catch unreachable;
+    defer loop.close(pair.client) catch unreachable;
+    defer loop.close(pair.server) catch unreachable;
+    try std.testing.expect(loop.options.same_thread);
+
+    var buffer: [1]u8 = undefined;
+    const read = try loop.submitRead(pair.server, &buffer, 71);
+    try std.testing.expectEqual(@as(usize, 0), try loop.runOnce(1_000_000));
+    try std.testing.expectError(error.InvalidHandle, loop.release(read));
+    const write = try loop.submitWrite(pair.client, "c", 72);
+    var seen_read = false;
+    var seen_write = false;
+    const limit = try linux.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!seen_read or !seen_write) {
+        _ = try loop.runOnce(0);
+        while (try loop.takeCompleted()) |completion| {
+            if (std.meta.eql(completion.id, read)) {
+                try std.testing.expect(!seen_read);
+                try std.testing.expectEqual(@as(usize, 1), completion.result.read.bytes);
+                try std.testing.expectEqual(@as(u8, 'c'), buffer[0]);
+                seen_read = true;
+            } else {
+                try std.testing.expectEqual(write, completion.id);
+                try std.testing.expect(!seen_write);
+                try std.testing.expectEqual(@as(usize, 1), completion.result.write);
+                seen_write = true;
+            }
+            try loop.release(completion.id);
+        }
+        if (try linux.monotonicNs() >= limit) return error.TestTimeout;
+    }
+
+    const canceled = try loop.submitRead(pair.server, &buffer, 73);
+    _ = try loop.runOnce(0);
+    try loop.cancel(canceled);
+    var retired = false;
+    while (!retired) {
+        _ = try loop.runOnce(0);
+        if (try loop.takeCompleted()) |completion| {
+            try std.testing.expectEqual(canceled, completion.id);
+            try std.testing.expectEqual(Result.cancelled, completion.result);
+            try std.testing.expectEqual(@as(u32, 0), loop.ring.outstanding());
+            try loop.release(canceled);
+            retired = true;
+        }
+        if (try linux.monotonicNs() >= limit) return error.TestTimeout;
+    }
+    try loop.wake();
+    try std.testing.expectEqual(@as(usize, 0), try loop.runOnce(1_000_000_000));
+    try std.testing.expectEqual(@as(?Completion, null), try loop.takeCompleted());
+    try std.testing.expectEqual(@as(usize, 0), try loop.runOnce(1_000_000));
 }
 
 test "uring performs no user-space allocations after initialization" {

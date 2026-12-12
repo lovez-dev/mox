@@ -54,6 +54,10 @@ pub const AdoptOptions = struct { connected: bool = false };
 /// error rather than allocating on the hot path. events bounds each scratch batch.
 pub const Options = struct {
     backend: Backend = .auto,
+    /// Linux-only COOP_TASKRUN opt-in. Init, submission, polling, waiting, and
+    /// deinit must stay on the initializing OS thread; worker wakeups are exempt.
+    /// Ignored on other platforms; defaults preserve serialized owner migration.
+    uring_same_thread: bool = false,
     operations: u32 = 1024,
     resources: u32 = 256,
     events: u32 = 64,
