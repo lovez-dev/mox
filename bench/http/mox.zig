@@ -34,6 +34,9 @@ pub fn main() !void {
         .executor = .disabled,
         .max_connections = 1024,
         .max_body_size = 4 * 1024 * 1024,
+        // Match axum's benchmark setup, which has no request or idle timeout layer.
+        .request_timeout_ms = 0,
+        .idle_timeout_ms = 0,
         .ready = ready,
         .routes = &.{
             .{ .method = .GET, .path = "/plain", .handler = plain },

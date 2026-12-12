@@ -4,7 +4,6 @@ package main
 import (
 	"log"
 	"runtime"
-	"time"
 
 	"github.com/fasthttp/router"
 	"github.com/valyala/fasthttp"
@@ -31,9 +30,10 @@ func main() {
 	})
 	server := &fasthttp.Server{
 		Handler:            routes.Handler,
-		ReadTimeout:        30 * time.Second,
-		WriteTimeout:       30 * time.Second,
-		IdleTimeout:        60 * time.Second,
+		// Match axum's benchmark setup; production timeout defaults are not changed.
+		ReadTimeout:        0,
+		WriteTimeout:       0,
+		IdleTimeout:        0,
 		MaxRequestBodySize: 4 * 1024 * 1024,
 	}
 	log.Fatal(server.ListenAndServe("127.0.0.1:8080"))

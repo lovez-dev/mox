@@ -24,6 +24,10 @@ uses `fasthttp.Server` with the published fasthttp router. The workflow verifies
 message and a live `anon_inode:[io_uring]` descriptor before any timed traffic. There is no
 fallback to epoll and no raw-socket responder replacing the MOX framework.
 
+The steady-state workloads do not exercise deadlines. To avoid charging only MOX for protections that
+Axum's configured server does not provide, this benchmark disables MOX request/idle deadlines and
+fasthttp read/write/idle timeouts. MOX production defaults remain unchanged.
+
 | Workload | Request | Required response |
 | --- | --- | --- |
 | plain | `GET /plain` | 200, `text/plain`, `Hello, World!` |
