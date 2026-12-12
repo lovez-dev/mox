@@ -1,0 +1,188 @@
+"""Deterministic profiling checks; no server, perf session or timed traffic runs."""
+
+import contextlib
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+SPEC = importlib.util.spec_from_file_location(
+    "http_cpu_profile", Path(__file__).with_name("profile.py")
+)
+PROFILE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(PROFILE)
+
+
+def valid_load(seconds=10):
+    return {"exit_code": 0, "errors": 0, "requests": 1000, "elapsed_seconds": seconds}
+
+
+class ProfileTests(unittest.TestCase):
+    def test_rejects_execution_outside_actions_before_starting_traffic(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("sys.argv", ["profile.py"]),
+            patch.object(PROFILE, "collect") as collect,
+            self.assertRaises(SystemExit) as failure,
+        ):
+            PROFILE.main()
+        self.assertEqual(failure.exception.code, 2)
+        collect.assert_not_called()
+
+    def test_failed_setup_produces_explicit_diagnostic_artifact(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            with (
+                patch.dict(os.environ, {
+                    "GITHUB_ACTIONS": "true", "GITHUB_RUN_ID": "123",
+                    "PROFILE_SETUP_OUTCOME": "failure",
+                }, clear=True),
+                patch("sys.argv", ["profile.py", "--output", temporary]),
+                patch.object(PROFILE, "collect") as collect,
+            ):
+                self.assertEqual(PROFILE.main(), 1)
+            result = json.loads((directory / "profile.json").read_text())
+            self.assertFalse(result["success"])
+            self.assertFalse(result["acceptance_sample"])
+            self.assertIn("setup failed", result["error"])
+            self.assertIn("FAIL", (directory / "summary.md").read_text())
+            collect.assert_not_called()
+
+    def test_discovers_package_perf_when_kernel_wrapper_is_unusable(self):
+        results = [
+            {"exit_code": 255, "stderr": "perf not found for this kernel"},
+            {"exit_code": 0, "stdout": "perf version 6.8"},
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            with (
+                patch.object(PROFILE.shutil, "which", return_value="/usr/bin/perf"),
+                patch.object(Path, "glob", return_value=[Path("/usr/lib/linux-tools/6.8/perf")]),
+                patch.object(PROFILE.benchmark, "command", side_effect=results) as command,
+            ):
+                self.assertEqual(
+                    PROFILE.select_perf(directory), str(Path("/usr/lib/linux-tools/6.8/perf"))
+                )
+            self.assertEqual(command.call_count, 2)
+            self.assertEqual(len(json.loads((directory / "perf-discovery.json").read_text())), 2)
+
+    def test_load_requires_complete_duration_and_response_validation(self):
+        PROFILE.require_valid_load(valid_load(), 10)
+        for invalid in (
+            {"exit_code": 1}, {"errors": 1}, {"requests": 0}, {"elapsed_seconds": 9.99},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                PROFILE.require_valid_load({**valid_load(), **invalid}, 10)
+
+    def test_rejects_foreign_listener_wrong_affinity_and_missing_uring(self):
+        binary = Path("/bin/mox").resolve()
+        state = {
+            "executable": str(binary), "cpu_affinity": [2],
+            "listener_inodes": ["123"],
+            "descriptors": {"3": "socket:[123]", "4": "anon_inode:[io_uring]"},
+        }
+        with patch.object(PROFILE.benchmark, "server_state", return_value=state):
+            self.assertEqual(PROFILE.verify_target(123, binary, 2), state)
+        for changed in (
+            {"executable": "/bin/other"}, {"cpu_affinity": [3]},
+            {"descriptors": {"3": "socket:[999]", "4": "anon_inode:[io_uring]"}},
+            {"descriptors": {"3": "socket:[123]"}},
+        ):
+            with (
+                self.subTest(changed=changed),
+                patch.object(PROFILE.benchmark, "server_state", return_value={**state, **changed}),
+                self.assertRaises(RuntimeError),
+            ):
+                PROFILE.verify_target(123, binary, 2)
+
+    def test_requires_acknowledged_recorder_before_traffic(self):
+        process = Mock()
+        process.poll.return_value = None
+        with (
+            patch.object(PROFILE.os, "write") as write,
+            patch.object(PROFILE.select, "select", return_value=([], [], [])),
+            patch.object(PROFILE.os, "read") as read,
+            self.assertRaisesRegex(RuntimeError, "did not acknowledge"),
+        ):
+            PROFILE.control_recording(process, 10, 11, "enable")
+        write.assert_called_once_with(10, b"enable\n")
+        read.assert_not_called()
+
+    def test_failed_response_validation_stops_recorder_and_releases_server(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            server_context = Mock()
+            server_context.__enter__ = Mock(return_value=Mock(pid=4321))
+            server_context.__exit__ = Mock(return_value=False)
+            recorder = Mock()
+            recorder.poll.return_value = None
+            recorder.wait.return_value = 0
+            with (
+                patch.object(PROFILE.benchmark, "cpu_layout", return_value=(2, [3], [])),
+                patch.object(PROFILE.os, "sched_setaffinity", create=True),
+                patch.object(PROFILE.benchmark, "server", return_value=server_context),
+                patch.object(PROFILE.benchmark, "load", side_effect=[
+                    valid_load(2), {**valid_load(), "errors": 1},
+                ]),
+                patch.object(PROFILE, "verify_target", return_value={}),
+                patch.object(PROFILE.subprocess, "Popen", return_value=recorder),
+                patch.object(PROFILE, "control_recording"),
+                self.assertRaisesRegex(RuntimeError, "response/duration validation"),
+            ):
+                PROFILE.collect("perf", Path("mox"), Path("loadgen"), directory, {})
+            recorder.send_signal.assert_called_once()
+            recorder.wait.assert_called_once_with(timeout=10)
+            server_context.__exit__.assert_called_once()
+            measured = json.loads((directory / "profile-load.json").read_text())
+            self.assertEqual(measured["errors"], 1)
+
+    def test_profile_attaches_only_to_verified_pid_and_keeps_samples_separate(self):
+        for report_text, succeeds in (("# Samples: 1K of event 'cpu-clock'\n", True),
+                                      ("# Samples: 0 of event 'cpu-clock'\n", False)):
+            with self.subTest(report_text=report_text), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                server = Mock(pid=4321)
+                recorder = Mock()
+                recorder.poll.return_value = None
+                recorder.wait.return_value = 0
+                result = {}
+                with (
+                    patch.object(PROFILE.benchmark, "cpu_layout", return_value=(2, [3], [])),
+                    patch.object(PROFILE.os, "sched_setaffinity", create=True),
+                    patch.object(
+                        PROFILE.benchmark, "server", return_value=contextlib.nullcontext(server)
+                    ),
+                    patch.object(
+                        PROFILE.benchmark, "load", side_effect=[valid_load(2), valid_load()]
+                    ) as load,
+                    patch.object(PROFILE, "verify_target", return_value={}) as verify,
+                    patch.object(PROFILE.subprocess, "Popen", return_value=recorder) as popen,
+                    patch.object(PROFILE, "control_recording") as control,
+                    patch.object(PROFILE.benchmark, "command", return_value={
+                        "exit_code": 0, "stdout": report_text, "stderr": "",
+                        "command": ["perf", "report"],
+                    }),
+                ):
+                    if succeeds:
+                        PROFILE.collect("perf", Path("mox"), Path("loadgen"), directory, result)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "no samples"):
+                            PROFILE.collect("perf", Path("mox"), Path("loadgen"), directory, result)
+                record_args = popen.call_args.args[0]
+                self.assertEqual(record_args[record_args.index("-p") + 1], "4321")
+                self.assertIn("--delay=-1", record_args)
+                self.assertEqual(control.call_args_list[0].args[-1], "enable")
+                self.assertEqual(control.call_args_list[1].args[-1], "disable")
+                self.assertEqual(verify.call_count, 2)
+                self.assertEqual(load.call_args_list[1].args[4:], ("plain", 64, 1, 10))
+                recorder.send_signal.assert_called_once()
+                self.assertTrue((directory / "perf-report.txt").exists())
+                self.assertFalse((directory / "samples.jsonl").exists())
+                self.assertFalse((directory / "gate.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

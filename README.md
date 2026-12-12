@@ -53,6 +53,11 @@ Already-buffered HTTP/1.1 requests can share a bounded response batch (at most 1
 and 64 KiB). Responses retain wire order; streams, files and protocol upgrades flush preceding
 ordinary responses before continuing. In-flight limits and absolute deadlines still apply.
 
+While an ordinary keepalive batch is sending, the server may prefetch one additional 16 KiB
+read into separate storage. It waits for SEND to retire before parsing or dispatching that
+input. Idle expiry requests cancellation and waits for the receive's actual terminal result,
+so a successful receive already queued for delivery is preserved.
+
 The framework exports `mox.io` for HTTP-facing address, filesystem and transport utilities.
 `mox.io.core` exposes the underlying I/O package. The core can also be developed independently
 from `io-core/` with the same compiler. Its public API is experimental; native UDP integration,

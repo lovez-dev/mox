@@ -7,6 +7,10 @@ on:
         description: Short correctness and setup run; never counts as performance acceptance
         type: boolean
         default: false
+      profile:
+        description: Collect a separate MOX CPU profile after comparison; never acceptance data
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -72,6 +76,30 @@ jobs:
           options=()
           if [ "$BENCH_DIAGNOSTIC" = "true" ]; then options+=(--diagnostic); fi
           python3 bench/http/run.py --seconds 10 --repetitions 5 "${options[@]}" 2>&1 | tee tmp/http-performance/runner.log
+      - name: Install and enable optional CPU profiling
+        id: profile_setup
+        if: ${{ !cancelled() && inputs.profile }}
+        run: |
+          set -o pipefail
+          mkdir -p tmp/http-performance/profile
+          {
+            sudo apt-get update || exit 1
+            sudo apt-get install -y linux-tools-common linux-tools-generic binutils || exit 1
+            if apt-cache show "linux-tools-$(uname -r)" >/dev/null 2>&1; then
+              sudo apt-get install -y "linux-tools-$(uname -r)" || exit 1
+            fi
+            sudo sysctl -w kernel.perf_event_paranoid=-1 || exit 1
+            sudo sysctl -w kernel.kptr_restrict=0 || exit 1
+            sysctl kernel.perf_event_paranoid kernel.kptr_restrict
+          } 2>&1 | tee tmp/http-performance/profile/setup.log
+      - name: Record MOX CPU profile (excluded from acceptance)
+        if: ${{ !cancelled() && inputs.profile }}
+        env:
+          PROFILE_SETUP_OUTCOME: ${{ steps.profile_setup.outcome }}
+        run: |
+          set -o pipefail
+          ulimit -n 65536
+          python3 bench/http/profile.py 2>&1 | tee tmp/http-performance/profile/runner.log
       - name: Upload raw samples, logs and environment
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

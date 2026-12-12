@@ -9,6 +9,13 @@ The optional `diagnostic` workflow input executes one short round to diagnose se
 correctness. It always writes `passed: false` and **DIAGNOSTIC ONLY — NOT ACCEPTANCE**; a successful
 diagnostic job means only that setup and response checks worked. Leave it disabled for acceptance.
 
+Enable the optional `profile` input to collect a separate MOX-only CPU profile after all
+comparative samples finish. It uses the unchanged benchmark executable with verified traffic,
+199 Hz `cpu-clock` sampling and DWARF call stacks. The `profile/` artifact includes `perf.data`,
+a symbolized report, executable, traffic checks and setup/recorder logs. These instrumented
+samples are excluded from throughput comparisons and the acceptance gate. Profiling failures
+remain visible even when the comparison gate has already failed.
+
 ## Workloads and fairness
 
 All servers use their complete public framework server, router, parameter extraction and body
