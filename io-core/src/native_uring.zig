@@ -642,74 +642,77 @@ test "uring single operation slot resets canceled state and sockaddr capacity ac
     defer peer.close(peer_listener) catch unreachable;
 
     for (0..3) |_| {
-        // IPv4 connect leaves a shorter sockaddr than the subsequent IPv6 accept
-        // requires. A stale input length would truncate the returned peer address.
-        const connect_id = try loop.submitConnect(try peer.localAddress(peer_listener), 101);
-        const connected = try waitCompletion(&loop);
-        try loop.release(connected.id);
-        const outgoing = connected.result.connected;
-        defer loop.close(outgoing) catch unreachable;
-        try std.testing.expectEqual(connect_id, connected.id);
-        try std.testing.expectEqual(@as(usize, 101), connected.user_data);
-        const peer_accept_id = try peer.submitAccept(peer_listener, 102);
-        const peer_accepted = try waitCompletion(&peer);
-        try peer.release(peer_accepted.id);
-        const outgoing_peer = peer_accepted.result.accepted.stream;
-        defer peer.close(outgoing_peer) catch unreachable;
-        try std.testing.expectEqual(peer_accept_id, peer_accepted.id);
+        // Keep each iteration within the configured socket table capacity.
+        {
+            // IPv4 connect leaves a shorter sockaddr than the subsequent IPv6 accept
+            // requires. A stale input length would truncate the returned peer address.
+            const connect_id = try loop.submitConnect(try peer.localAddress(peer_listener), 101);
+            const connected = try waitCompletion(&loop);
+            try loop.release(connected.id);
+            const outgoing = connected.result.connected;
+            defer loop.close(outgoing) catch unreachable;
+            try std.testing.expectEqual(connect_id, connected.id);
+            try std.testing.expectEqual(@as(usize, 101), connected.user_data);
+            const peer_accept_id = try peer.submitAccept(peer_listener, 102);
+            const peer_accepted = try waitCompletion(&peer);
+            try peer.release(peer_accepted.id);
+            const outgoing_peer = peer_accepted.result.accepted.stream;
+            defer peer.close(outgoing_peer) catch unreachable;
+            try std.testing.expectEqual(peer_accept_id, peer_accepted.id);
 
-        const canceled_accept_id = try loop.submitAccept(listener, 103);
-        try loop.cancel(canceled_accept_id);
-        const canceled_accept = try waitCompletion(&loop);
-        try loop.release(canceled_accept.id);
-        try std.testing.expectEqual(canceled_accept_id, canceled_accept.id);
-        try std.testing.expectEqual(Result.cancelled, canceled_accept.result);
-        try std.testing.expectEqual(@as(usize, 103), canceled_accept.user_data);
+            const canceled_accept_id = try loop.submitAccept(listener, 103);
+            try loop.cancel(canceled_accept_id);
+            const canceled_accept = try waitCompletion(&loop);
+            try loop.release(canceled_accept.id);
+            try std.testing.expectEqual(canceled_accept_id, canceled_accept.id);
+            try std.testing.expectEqual(Result.cancelled, canceled_accept.result);
+            try std.testing.expectEqual(@as(usize, 103), canceled_accept.user_data);
 
-        const peer_connect_id = try peer.submitConnect(try loop.localAddress(listener), 104);
-        const peer_connected = try waitCompletion(&peer);
-        try peer.release(peer_connected.id);
-        const incoming_peer = peer_connected.result.connected;
-        defer peer.close(incoming_peer) catch unreachable;
-        try std.testing.expectEqual(peer_connect_id, peer_connected.id);
-        const accept_id = try loop.submitAccept(listener, 105);
-        const accepted = try waitCompletion(&loop);
-        try loop.release(accepted.id);
-        const incoming = accepted.result.accepted.stream;
-        defer loop.close(incoming) catch unreachable;
-        try std.testing.expectEqual(accept_id, accepted.id);
-        try std.testing.expectEqual(@as(usize, 105), accepted.user_data);
-        try std.testing.expect(std.meta.eql(
-            try peer.localAddress(incoming_peer),
-            accepted.result.accepted.peer,
-        ));
-        try std.testing.expectError(error.InvalidHandle, loop.cancel(canceled_accept_id));
+            const peer_connect_id = try peer.submitConnect(try loop.localAddress(listener), 104);
+            const peer_connected = try waitCompletion(&peer);
+            try peer.release(peer_connected.id);
+            const incoming_peer = peer_connected.result.connected;
+            defer peer.close(incoming_peer) catch unreachable;
+            try std.testing.expectEqual(peer_connect_id, peer_connected.id);
+            const accept_id = try loop.submitAccept(listener, 105);
+            const accepted = try waitCompletion(&loop);
+            try loop.release(accepted.id);
+            const incoming = accepted.result.accepted.stream;
+            defer loop.close(incoming) catch unreachable;
+            try std.testing.expectEqual(accept_id, accepted.id);
+            try std.testing.expectEqual(@as(usize, 105), accepted.user_data);
+            try std.testing.expect(std.meta.eql(
+                try peer.localAddress(incoming_peer),
+                accepted.result.accepted.peer,
+            ));
+            try std.testing.expectError(error.InvalidHandle, loop.cancel(canceled_accept_id));
 
-        var buffer: [8]u8 = @splat(0xa5);
-        const canceled_read_id = try loop.submitRead(incoming, &buffer, 106);
-        try loop.cancel(canceled_read_id);
-        const canceled_read = try waitCompletion(&loop);
-        try loop.release(canceled_read.id);
-        try std.testing.expectEqual(canceled_read_id, canceled_read.id);
-        try std.testing.expectEqual(Result.cancelled, canceled_read.result);
-        for (buffer) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
+            var buffer: [8]u8 = @splat(0xa5);
+            const canceled_read_id = try loop.submitRead(incoming, &buffer, 106);
+            try loop.cancel(canceled_read_id);
+            const canceled_read = try waitCompletion(&loop);
+            try loop.release(canceled_read.id);
+            try std.testing.expectEqual(canceled_read_id, canceled_read.id);
+            try std.testing.expectEqual(Result.cancelled, canceled_read.result);
+            for (buffer) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
 
-        const read_id = try loop.submitRead(incoming, &buffer, 107);
-        const write_id = try peer.submitWrite(incoming_peer, "reuse", 108);
-        const written = try waitCompletion(&peer);
-        try peer.release(written.id);
-        try std.testing.expectEqual(write_id, written.id);
-        try std.testing.expectEqual(@as(usize, 5), written.result.write);
-        const received = try waitCompletion(&loop);
-        try loop.release(received.id);
-        try std.testing.expectEqual(read_id, received.id);
-        try std.testing.expectEqual(@as(usize, 107), received.user_data);
-        try std.testing.expectEqual(@as(usize, 5), received.result.read.bytes);
-        try std.testing.expectEqualSlices(u8, "reuse", buffer[0..5]);
-        for (buffer[5..]) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
-        try std.testing.expectError(error.InvalidHandle, loop.cancel(canceled_read_id));
-        try std.testing.expectEqual(@as(?Completion, null), try loop.takeCompleted());
-        try std.testing.expectEqual(@as(?Completion, null), try peer.takeCompleted());
+            const read_id = try loop.submitRead(incoming, &buffer, 107);
+            const write_id = try peer.submitWrite(incoming_peer, "reuse", 108);
+            const written = try waitCompletion(&peer);
+            try peer.release(written.id);
+            try std.testing.expectEqual(write_id, written.id);
+            try std.testing.expectEqual(@as(usize, 5), written.result.write);
+            const received = try waitCompletion(&loop);
+            try loop.release(received.id);
+            try std.testing.expectEqual(read_id, received.id);
+            try std.testing.expectEqual(@as(usize, 107), received.user_data);
+            try std.testing.expectEqual(@as(usize, 5), received.result.read.bytes);
+            try std.testing.expectEqualSlices(u8, "reuse", buffer[0..5]);
+            for (buffer[5..]) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
+            try std.testing.expectError(error.InvalidHandle, loop.cancel(canceled_read_id));
+            try std.testing.expectEqual(@as(?Completion, null), try loop.takeCompleted());
+            try std.testing.expectEqual(@as(?Completion, null), try peer.takeCompleted());
+        }
     }
 }
 
