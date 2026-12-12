@@ -368,6 +368,15 @@ fn RingWithSyscalls(comptime s: type) type {
         pub fn wait(self: *Self, timeout_ns: ?u64) Error!bool {
             try self.checkOpen();
             const finite = timeout_ns != null and timeout_ns.? != 0;
+            // Publish pending SQEs with task work or recoverable CQ overflow in
+            // one nonblocking enter before probing CQEs. Otherwise keep submission
+            // and the blocking wait combined below, without an extra flush syscall.
+            const pending_at_entry = self.local_tail -%
+                @atomicLoad(u32, self.sq_head, .acquire);
+            if (pending_at_entry != 0 and try self.needsCompletionProgress()) {
+                try self.checkOverflow();
+                try self.flush();
+            }
             // Zero polls also progress cooperative task work. Existing or retained
             // CQEs must not prevent publishing newly queued requests.
             if ((timeout_ns != null and timeout_ns.? == 0) or try self.hasCompletion()) {
@@ -788,6 +797,288 @@ test "retained results with a full overflowing CQ do not repeatedly enter withou
         try std.testing.expect(!try ring.wait(0));
         try std.testing.expectEqual(@as(?Cqe, null), try ring.pop());
         try std.testing.expectEqual(taskrun_calls + 1, Kernel.getevents_calls);
+    }
+}
+
+test "wait retains a full overflowing CQ while submitting pending SQEs with task work" {
+    const Kernel = CompletionTestKernel;
+    const TestRing = RingWithSyscalls(Kernel);
+    Kernel.reset(true);
+    var retained: [4]Cqe = undefined;
+    var sqes: [2]Sqe = undefined;
+    var sq_array: [2]u32 = undefined;
+    var ring: TestRing = .{
+        .fd = 1,
+        .sq_head = &Kernel.sq_head,
+        .sq_tail = &Kernel.sq_tail,
+        .sq_flags = &Kernel.flags,
+        .cq_overflow = &Kernel.overflow,
+        .cq_head = &Kernel.head,
+        .cq_tail = &Kernel.tail,
+        .cqes = &Kernel.cqes,
+        .cq_capacity = 2,
+        .cq_mask = 1,
+        .sqes = &sqes,
+        .sq_array = &sq_array,
+        .sq_capacity = 2,
+        .sq_mask = 1,
+        .retained = &retained,
+        .user_capacity = 4,
+        .user_outstanding = 3,
+    };
+    try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 30 });
+
+    try std.testing.expect(try ring.wait(0));
+
+    try std.testing.expectEqual(@as(usize, 2), Kernel.getevents_calls);
+    try std.testing.expectEqual(@as(usize, 1), Kernel.blocked_calls);
+    try std.testing.expect(Kernel.overflow_delivered);
+    try std.testing.expectEqual(@as(u32, 1), Kernel.sq_head);
+    try std.testing.expectEqual(@as(usize, 2), ring.retained_count);
+    for ([_]u64{ 14, 15, 16 }) |token| {
+        try std.testing.expectEqual(token, (try ring.pop()).?.user_data);
+    }
+    try std.testing.expectEqual(@as(u32, 1), ring.outstanding());
+    try std.testing.expectEqual(@as(?Cqe, null), try ring.pop());
+    try std.testing.expectEqual(@as(usize, 2), Kernel.getevents_calls);
+}
+
+// Models submission acceptance and task-work progression independently so wait
+// tests catch an unnecessary progress-only enter before publishing pending SQEs.
+const WaitSubmissionTestKernel = struct {
+    const EnterCall = struct {
+        submit: u32,
+        minimum: u32,
+        flags: u32,
+    };
+    const Acceptance = enum { all, short_first, busy_first };
+
+    var sq_head: u32 = 0;
+    var sq_tail: u32 = 0;
+    var cq_head: u32 = 0;
+    var cq_tail: u32 = 0;
+    var flags: u32 = 0;
+    var overflow: u32 = 0;
+    var sqes: [4]Sqe = undefined;
+    var sq_array: [4]u32 = undefined;
+    var cqes: [4]Cqe = undefined;
+    var retained: [4]Cqe = undefined;
+    var calls: [8]EnterCall = undefined;
+    var call_count: usize = 0;
+    var clock_reads: usize = 0;
+    var acceptance: Acceptance = .all;
+
+    const errno = @import("linux_abi.zig").errno;
+
+    fn reset(taskrun: bool, existing_cqe: bool, mode: Acceptance) void {
+        sq_head = 0;
+        sq_tail = 0;
+        cq_head = 0;
+        cq_tail = if (existing_cqe) 1 else 0;
+        flags = if (taskrun) abi.sq_taskrun else 0;
+        overflow = 0;
+        cqes[0] = .{ .user_data = 10, .result = 17, .flags = 0 };
+        retained[0] = .{ .user_data = 9, .result = 19, .flags = 0 };
+        call_count = 0;
+        clock_reads = 0;
+        acceptance = mode;
+    }
+
+    fn makeRing() RingWithSyscalls(@This()) {
+        return .{
+            .fd = 1,
+            .sq_head = &sq_head,
+            .sq_tail = &sq_tail,
+            .sq_flags = &flags,
+            .cq_overflow = &overflow,
+            .cq_head = &cq_head,
+            .cq_tail = &cq_tail,
+            .cqes = &cqes,
+            .cq_capacity = 4,
+            .cq_mask = 3,
+            .sqes = &sqes,
+            .sq_array = &sq_array,
+            .sq_capacity = 4,
+            .sq_mask = 3,
+            .retained = &retained,
+            .user_capacity = 8,
+            .user_outstanding = cq_tail -% cq_head,
+            .extended_wait = true,
+        };
+    }
+
+    fn uringEnter(_: i32, submit: u32, minimum: u32, enter_flags: u32, _: ?*const anyopaque) isize {
+        if (call_count == calls.len or submit != sq_tail -% sq_head) return -999;
+        calls[call_count] = .{ .submit = submit, .minimum = minimum, .flags = enter_flags };
+        call_count += 1;
+        if (enter_flags & abi.enter_getevents != 0) flags &= ~abi.sq_taskrun;
+        if (acceptance == .busy_first and call_count == 1) return -16;
+
+        const accepted = if (acceptance == .short_first and call_count == 1)
+            @min(submit, 1)
+        else
+            submit;
+        sq_head +%= accepted;
+        // Only a blocking enter creates a new result. Nonblocking submission
+        // must preserve the CQE that was already visible at wait entry.
+        if (minimum != 0 and cq_head == cq_tail) {
+            cqes[cq_tail & 3] = .{ .user_data = 30, .result = 0, .flags = 0 };
+            cq_tail +%= 1;
+        }
+        return @intCast(accepted);
+    }
+
+    fn monotonicNs() error{ Interrupted, ClockUnavailable }!u128 {
+        clock_reads += 1;
+        return clock_reads;
+    }
+
+    fn read(_: i32, _: []u8) isize {
+        return -11;
+    }
+};
+
+test "wait shares pending submission and task work while preserving visible and retained CQEs" {
+    const Kernel = WaitSubmissionTestKernel;
+    for ([_]?u64{ 0, 1000, null }) |timeout_ns| {
+        for ([_]bool{ false, true }) |with_retained| {
+            Kernel.reset(true, true, .all);
+            var ring = Kernel.makeRing();
+            if (with_retained) {
+                ring.retained_count = 1;
+                ring.user_outstanding += 1;
+            }
+            try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 30 });
+
+            try std.testing.expect(try ring.wait(timeout_ns));
+
+            try std.testing.expectEqual(@as(usize, 1), Kernel.call_count);
+            try std.testing.expectEqual(@as(u32, 1), Kernel.calls[0].submit);
+            try std.testing.expectEqual(@as(u32, 0), Kernel.calls[0].minimum);
+            try std.testing.expectEqual(abi.enter_getevents, Kernel.calls[0].flags);
+            try std.testing.expectEqual(@as(u32, 1), Kernel.sq_head);
+            try std.testing.expectEqual(@as(usize, 0), Kernel.clock_reads);
+            if (with_retained) {
+                const completion = (try ring.pop()).?;
+                try std.testing.expectEqual(@as(u64, 9), completion.user_data);
+                try std.testing.expectEqual(@as(i32, 19), completion.result);
+            }
+            const completion = (try ring.pop()).?;
+            try std.testing.expectEqual(@as(u64, 10), completion.user_data);
+            try std.testing.expectEqual(@as(i32, 17), completion.result);
+            try std.testing.expectEqual(@as(u32, 1), ring.outstanding());
+            try std.testing.expectEqual(@as(?Cqe, null), try ring.pop());
+            try std.testing.expectEqual(@as(usize, 1), Kernel.call_count);
+        }
+    }
+}
+
+test "wait shared task work submission retries only the unaccepted suffix after short or busy enter" {
+    const Kernel = WaitSubmissionTestKernel;
+    for ([_]?u64{ 0, 1000, null }) |timeout_ns| {
+        for ([_]Kernel.Acceptance{ .short_first, .busy_first }) |mode| {
+            Kernel.reset(true, true, mode);
+            var ring = Kernel.makeRing();
+            try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 30 });
+            try ring.enqueue(.{
+                .opcode = abi.op_async_cancel,
+                .address = 30,
+                .user_data = 31,
+            });
+
+            try std.testing.expect(try ring.wait(timeout_ns));
+
+            try std.testing.expectEqual(@as(usize, 2), Kernel.call_count);
+            try std.testing.expectEqual(@as(u32, 2), Kernel.calls[0].submit);
+            try std.testing.expectEqual(abi.enter_getevents, Kernel.calls[0].flags);
+            try std.testing.expectEqual(
+                @as(u32, if (mode == .short_first) 1 else 2),
+                Kernel.calls[1].submit,
+            );
+            try std.testing.expectEqual(@as(u32, 0), Kernel.calls[1].flags);
+            for (Kernel.calls[0..Kernel.call_count]) |call| {
+                try std.testing.expectEqual(@as(u32, 0), call.minimum);
+            }
+            try std.testing.expectEqual(@as(u32, 2), Kernel.sq_head);
+            const completion = (try ring.pop()).?;
+            try std.testing.expectEqual(@as(u64, 10), completion.user_data);
+            try std.testing.expectEqual(@as(i32, 17), completion.result);
+            try std.testing.expectEqual(@as(u32, 2), ring.outstanding());
+            try std.testing.expectEqual(@as(?Cqe, null), try ring.pop());
+            try std.testing.expectEqual(@as(usize, 2), Kernel.call_count);
+        }
+    }
+}
+
+test "wait preserves published SQEs when shared task work submission remains busy" {
+    const Kernel = WaitSubmissionTestKernel;
+    Kernel.reset(true, false, .busy_first);
+    var ring = Kernel.makeRing();
+    try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 30 });
+
+    try std.testing.expectError(error.WouldBlock, ring.wait(0));
+
+    try std.testing.expectEqual(@as(usize, 1), Kernel.call_count);
+    try std.testing.expectEqual(@as(u32, 1), Kernel.calls[0].submit);
+    try std.testing.expectEqual(abi.enter_getevents, Kernel.calls[0].flags);
+    try std.testing.expectEqual(@as(u32, 1), Kernel.sq_tail);
+    try std.testing.expectEqual(@as(u32, 0), Kernel.sq_head);
+    try std.testing.expectEqual(@as(u32, 1), ring.outstanding());
+
+    try std.testing.expect(!try ring.wait(0));
+
+    try std.testing.expectEqual(@as(usize, 2), Kernel.call_count);
+    try std.testing.expectEqual(@as(u32, 1), Kernel.calls[1].submit);
+    try std.testing.expectEqual(@as(u32, 0), Kernel.calls[1].minimum);
+    try std.testing.expectEqual(@as(u32, 0), Kernel.calls[1].flags);
+    try std.testing.expectEqual(@as(u32, 1), Kernel.sq_head);
+    try std.testing.expectEqual(@as(u32, 1), ring.outstanding());
+}
+
+test "wait continues to block for completion after shared task work submits pending SQEs" {
+    const Kernel = WaitSubmissionTestKernel;
+    for ([_]?u64{ 0, 1000, null }) |timeout_ns| {
+        Kernel.reset(true, false, .all);
+        var ring = Kernel.makeRing();
+        try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 30 });
+
+        const ready = try ring.wait(timeout_ns);
+        try std.testing.expectEqual(timeout_ns != null and timeout_ns.? == 0, !ready);
+        try std.testing.expectEqual(@as(u32, 1), Kernel.sq_head);
+        try std.testing.expectEqual(@as(u32, 1), ring.outstanding());
+
+        if (timeout_ns != null and timeout_ns.? == 0) {
+            try std.testing.expectEqual(@as(usize, 1), Kernel.call_count);
+        } else {
+            try std.testing.expectEqual(@as(usize, 2), Kernel.call_count);
+            try std.testing.expectEqual(@as(u32, 0), Kernel.calls[1].submit);
+            try std.testing.expectEqual(@as(u32, 1), Kernel.calls[1].minimum);
+            const expected_flags = abi.enter_getevents |
+                (if (timeout_ns != null) abi.enter_ext_arg else @as(u32, 0));
+            try std.testing.expectEqual(expected_flags, Kernel.calls[1].flags);
+            try std.testing.expectEqual(@as(u64, 30), (try ring.pop()).?.user_data);
+            try std.testing.expectEqual(@as(u32, 0), ring.outstanding());
+        }
+    }
+}
+
+test "wait without task work combines pending submission and blocking wait in one enter" {
+    const Kernel = WaitSubmissionTestKernel;
+    for ([_]?u64{ 1000, null }) |timeout_ns| {
+        Kernel.reset(false, false, .all);
+        var ring = Kernel.makeRing();
+        try ring.enqueue(.{ .opcode = abi.op_nop, .user_data = 30 });
+
+        try std.testing.expect(try ring.wait(timeout_ns));
+
+        try std.testing.expectEqual(@as(usize, 1), Kernel.call_count);
+        try std.testing.expectEqual(@as(u32, 1), Kernel.calls[0].submit);
+        try std.testing.expectEqual(@as(u32, 1), Kernel.calls[0].minimum);
+        const expected_flags = abi.enter_getevents |
+            (if (timeout_ns != null) abi.enter_ext_arg else @as(u32, 0));
+        try std.testing.expectEqual(expected_flags, Kernel.calls[0].flags);
+        try std.testing.expectEqual(@as(u64, 30), (try ring.pop()).?.user_data);
+        try std.testing.expectEqual(@as(u32, 0), ring.outstanding());
     }
 }
 
