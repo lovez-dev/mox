@@ -285,7 +285,7 @@ test "unlimited budget still prevents accounting overflow before backing allocat
 }
 
 test "concurrent budget admission preserves the limit and publishes pressure" {
-    const sync = @import("../mox_io/native/sync.zig");
+    const sync = @import("mox_io").sync;
     const Workers = struct {
         budget: *Budget,
         mutex: sync.Mutex = .{},
