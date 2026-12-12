@@ -122,8 +122,42 @@ const Node = struct {
 
     /// Capture the remaining path for a trailing `*name` segment.
     wildcard_name: ?[]const u8 = null,
+    /// One owning array, partitioned by kind without changing order within a kind.
     children: std.ArrayListUnmanaged(*Node) = .empty,
+    literal_end: usize = 0,
+    parameter_end: usize = 0,
     entries: std.ArrayListUnmanaged(Entry) = .empty,
+
+    fn literalChildren(self: *const Node) []const *Node {
+        return self.children.items[0..self.literal_end];
+    }
+
+    fn parameterChildren(self: *const Node) []const *Node {
+        return self.children.items[self.literal_end..self.parameter_end];
+    }
+
+    fn wildcardChildren(self: *const Node) []const *Node {
+        return self.children.items[self.parameter_end..];
+    }
+
+    fn addChild(self: *Node, gpa: std.mem.Allocator, value: Node) !*Node {
+        const child = try gpa.create(Node);
+        errdefer gpa.destroy(child);
+        child.* = value;
+
+        // Publish ownership and group boundaries only after insertion succeeds.
+        if (value.wildcard_name != null) {
+            try self.children.append(gpa, child);
+        } else if (value.param_name != null) {
+            try self.children.insert(gpa, self.parameter_end, child);
+            self.parameter_end += 1;
+        } else {
+            try self.children.insert(gpa, self.literal_end, child);
+            self.literal_end += 1;
+            self.parameter_end += 1;
+        }
+        return child;
+    }
 };
 
 const max_segments = 32;
@@ -233,29 +267,22 @@ fn searchPath(node: *Node, segments: []const []const u8, target: []const u8) ?*N
         return if (node.entries.items.len > 0) node else null;
     }
     const segment = segments[0];
-    for (node.children.items) |child| {
-        if (child.param_name != null or child.wildcard_name != null) {
-            continue;
-        }
+    for (node.literalChildren()) |child| {
         if (std.mem.eql(u8, child.segment, segment)) {
             if (searchPath(child, segments[1..], target)) |found| {
                 return found;
             }
         }
     }
-    for (node.children.items) |child| {
-        if (child.param_name != null) {
-            if (searchPath(child, segments[1..], target)) |found| {
-                return found;
-            }
+    for (node.parameterChildren()) |child| {
+        if (searchPath(child, segments[1..], target)) |found| {
+            return found;
         }
     }
-    for (node.children.items) |child| {
-        if (child.wildcard_name != null) {
-            const offset = @intFromPtr(segment.ptr) - @intFromPtr(target.ptr);
-            if (offset != 0 and child.entries.items.len > 0) {
-                return child;
-            }
+    for (node.wildcardChildren()) |child| {
+        const offset = @intFromPtr(segment.ptr) - @intFromPtr(target.ptr);
+        if (offset != 0 and child.entries.items.len > 0) {
+            return child;
         }
     }
     return null;
@@ -281,22 +308,19 @@ fn insert(gpa: std.mem.Allocator, root: *Node, route: Route) !void {
     for (splitPath(route.path, &buffer)) |segment| {
         // A wildcard consumes the remainder and must be the final segment.
         if (segment.len > 1 and segment[0] == '*') {
-            const child = try gpa.create(Node);
-            child.* = .{ .wildcard_name = segment[1..] };
-            try node.children.append(gpa, child);
-            node = child;
+            node = try node.addChild(gpa, .{ .wildcard_name = segment[1..] });
             break;
         }
 
         const is_param = segment.len > 1 and segment[0] == ':';
+        const children = if (is_param) node.parameterChildren() else node.literalChildren();
         var found: ?*Node = null;
 
-        for (node.children.items) |child| {
+        for (children) |child| {
             const hit = if (is_param)
-                child.param_name != null and std.mem.eql(u8, child.param_name.?, segment[1..])
+                std.mem.eql(u8, child.param_name.?, segment[1..])
             else
-                child.param_name == null and child.wildcard_name == null and
-                    std.mem.eql(u8, child.segment, segment);
+                std.mem.eql(u8, child.segment, segment);
             if (hit) {
                 found = child;
                 break;
@@ -308,10 +332,10 @@ fn insert(gpa: std.mem.Allocator, root: *Node, route: Route) !void {
             continue;
         }
 
-        const child = try gpa.create(Node);
-        child.* = if (is_param) .{ .param_name = segment[1..] } else .{ .segment = segment };
-        try node.children.append(gpa, child);
-        node = child;
+        node = try node.addChild(gpa, if (is_param)
+            .{ .param_name = segment[1..] }
+        else
+            .{ .segment = segment });
     }
 
     try node.entries.append(gpa, .{
@@ -339,10 +363,7 @@ fn search(
 
     const segment = segments[0];
 
-    for (node.children.items) |child| {
-        if (child.param_name != null or child.wildcard_name != null) {
-            continue;
-        }
+    for (node.literalChildren()) |child| {
         if (std.mem.eql(u8, child.segment, segment)) {
             if (search(child, segments[1..], target, method, params)) |handler| {
                 return handler;
@@ -350,32 +371,28 @@ fn search(
         }
     }
 
-    for (node.children.items) |child| {
-        if (child.param_name) |name| {
-            const saved = params.len;
-            if (params.push(name, segment)) {
-                if (search(child, segments[1..], target, method, params)) |handler| {
-                    return handler;
-                }
+    for (node.parameterChildren()) |child| {
+        const saved = params.len;
+        if (params.push(child.param_name.?, segment)) {
+            if (search(child, segments[1..], target, method, params)) |handler| {
+                return handler;
             }
-            params.len = saved;
         }
+        params.len = saved;
     }
 
-    for (node.children.items) |child| {
-        if (child.wildcard_name) |name| {
-            const offset = @intFromPtr(segment.ptr) - @intFromPtr(target.ptr);
-            if (offset == 0) {
-                continue;
-            }
-            const saved = params.len;
-            if (params.push(name, target[offset - 1 ..])) {
-                if (entryAt(child, method)) |handler| {
-                    return handler;
-                }
-            }
-            params.len = saved;
+    for (node.wildcardChildren()) |child| {
+        const offset = @intFromPtr(segment.ptr) - @intFromPtr(target.ptr);
+        if (offset == 0) {
+            continue;
         }
+        const saved = params.len;
+        if (params.push(child.wildcard_name.?, target[offset - 1 ..])) {
+            if (entryAt(child, method)) |handler| {
+                return handler;
+            }
+        }
+        params.len = saved;
     }
 
     return null;
@@ -518,4 +535,109 @@ test "catch-all captures the remainder with a leading slash" {
     // Literal siblings retain precedence.
     var sibling: Params = .{};
     try std.testing.expectEqual(@as(?Handler, probe), router.match(.GET, "/users/me", &sibling));
+}
+
+test "literal method mismatch falls back to a parameter without changing path precedence" {
+    var router = try Router.init(std.testing.allocator, &.{
+        .{ .method = .DELETE, .path = "/items/*rest", .handler = probe },
+        .{ .method = .GET, .path = "/items/:id", .handler = probe },
+        .{ .method = .POST, .path = "/items/fixed", .handler = probe },
+        .{ .method = .GET, .path = "/items/other", .handler = probe },
+    });
+    defer router.deinit();
+
+    for ([_]std.http.Method{ .GET, .HEAD }) |method| {
+        var params: Params = .{};
+        const entry = router.matchEntry(method, "/items/fixed", &params).?;
+        try std.testing.expectEqualStrings("/items/:id", entry.path);
+        try std.testing.expectEqual(@as(usize, 1), params.len);
+        try std.testing.expectEqualStrings("fixed", params.get("id").?);
+    }
+
+    var literal_params: Params = .{};
+    const literal = router.matchEntry(.POST, "/items/fixed", &literal_params).?;
+    try std.testing.expectEqualStrings("/items/fixed", literal.path);
+    try std.testing.expectEqual(@as(usize, 0), literal_params.len);
+
+    var allowed: [8]std.http.Method = undefined;
+    const count = router.allowedMethods("/items/fixed", &allowed);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqual(std.http.Method.POST, allowed[0]);
+}
+
+test "parameter alternatives retain order and roll captures back before wildcard fallback" {
+    var router = try Router.init(std.testing.allocator, &.{
+        .{ .method = .DELETE, .path = "/files/*deleted", .handler = probe },
+        .{ .method = .GET, .path = "/files/:first/left", .handler = probe },
+        .{ .method = .POST, .path = "/files/:second/right", .handler = probe },
+        .{ .method = .GET, .path = "/files/*rest", .handler = probe },
+        .{ .method = .POST, .path = "/files/fixed", .handler = probe },
+        .{ .method = .GET, .path = "/files/:second/left", .handler = probe },
+    });
+    defer router.deinit();
+
+    var first_params: Params = .{};
+    const first = router.matchEntry(.HEAD, "/files/value/left", &first_params).?;
+    try std.testing.expectEqualStrings("/files/:first/left", first.path);
+    try std.testing.expectEqualStrings("value", first_params.get("first").?);
+    try std.testing.expect(first_params.get("second") == null);
+
+    var second_params: Params = .{};
+    const second = router.matchEntry(.POST, "/files/value/right", &second_params).?;
+    try std.testing.expectEqualStrings("/files/:second/right", second.path);
+    try std.testing.expectEqualStrings("value", second_params.get("second").?);
+    try std.testing.expect(second_params.get("first") == null);
+
+    var wildcard_params: Params = .{};
+    try std.testing.expect(wildcard_params.push("existing", "kept"));
+    const wildcard = router.matchEntry(.GET, "/files/value//right/", &wildcard_params).?;
+    try std.testing.expectEqualStrings("/files/*rest", wildcard.path);
+    try std.testing.expectEqual(@as(usize, 2), wildcard_params.len);
+    try std.testing.expectEqualStrings("kept", wildcard_params.get("existing").?);
+    try std.testing.expectEqualStrings("/value//right/", wildcard_params.get("rest").?);
+    try std.testing.expect(wildcard_params.get("first") == null);
+    try std.testing.expect(wildcard_params.get("second") == null);
+    try std.testing.expect(wildcard_params.get("deleted") == null);
+
+    try std.testing.expect(router.matchEntry(.PUT, "/files/value/right", &wildcard_params) == null);
+    try std.testing.expectEqual(@as(usize, 2), wildcard_params.len);
+    try std.testing.expectEqualStrings("/value//right/", wildcard_params.get("rest").?);
+
+    var allowed: [8]std.http.Method = undefined;
+    const parameter_count = router.allowedMethods("/files/value/right", &allowed);
+    try std.testing.expectEqual(@as(usize, 1), parameter_count);
+    try std.testing.expectEqual(std.http.Method.POST, allowed[0]);
+    const wildcard_count = router.allowedMethods("/files/value/unknown", &allowed);
+    try std.testing.expectEqual(@as(usize, 1), wildcard_count);
+    try std.testing.expectEqual(std.http.Method.DELETE, allowed[0]);
+}
+
+test "router initialization cleans up every failed allocation while inserting child groups" {
+    const allocation = struct {
+        fn check(gpa: std.mem.Allocator) !void {
+            var router = try Router.init(gpa, &.{
+                .{ .method = .GET, .path = "/*rest", .handler = probe },
+                .{ .method = .GET, .path = "/:first/a", .handler = probe },
+                .{ .method = .POST, .path = "/a", .handler = probe },
+                .{ .method = .GET, .path = "/:second/b", .handler = probe },
+                .{ .method = .POST, .path = "/*other", .handler = probe },
+                .{ .method = .GET, .path = "/b", .handler = probe },
+                .{ .method = .GET, .path = "/c", .handler = probe },
+                .{ .method = .GET, .path = "/d", .handler = probe },
+                .{ .method = .GET, .path = "/e", .handler = probe },
+                .{ .method = .GET, .path = "/f", .handler = probe },
+                .{ .method = .GET, .path = "/g", .handler = probe },
+                .{ .method = .GET, .path = "/h", .handler = probe },
+                .{ .method = .GET, .path = "/a/:id/end", .handler = probe },
+            });
+            defer router.deinit();
+
+            var params: Params = .{};
+            const entry = router.matchEntry(.GET, "/value/b", &params).?;
+            try std.testing.expectEqualStrings("/:second/b", entry.path);
+            try std.testing.expectEqualStrings("value", params.get("second").?);
+            try std.testing.expect(params.get("first") == null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocation.check, .{});
 }

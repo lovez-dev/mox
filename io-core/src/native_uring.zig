@@ -145,6 +145,21 @@ const UringLoop = if (is_supported) struct {
         result: Result = undefined,
         address: linux.SockStorage = .{},
         address_len: linux.SockLen = @sizeOf(linux.SockStorage),
+
+        // Reset only after both target and cancel CQEs retire, or before enqueue.
+        // Address bytes are scratch: accept overwrites its returned length, and
+        // connect fully encodes its address. result is unread until retireTarget.
+        fn reset(self: *Meta) void {
+            self.id = null;
+            self.kind = .read;
+            self.socket = 0;
+            self.reserved_stream = null;
+            self.target_done = false;
+            self.cancel_pending = false;
+            self.cancel_requested = false;
+            self.completed = false;
+            self.address_len = @sizeOf(linux.SockStorage);
+        }
     };
 
     allocator: std.mem.Allocator,
@@ -399,7 +414,7 @@ const UringLoop = if (is_supported) struct {
         const meta = self.metaFor(id) orelse return error.InvalidHandle;
         if (!meta.completed or !meta.target_done or meta.cancel_pending) return error.InvalidHandle;
         self.operations.release(id) catch return error.InvalidHandle;
-        meta.* = .{};
+        meta.reset();
     }
 
     fn retireTarget(self: *Self, id: OperationId, result: i32) Error!void {
@@ -481,13 +496,17 @@ const UringLoop = if (is_supported) struct {
 
     fn reserveOperation(self: *Self, kind: Kind, socket: u32, user_data: usize) Error!OperationId {
         const id = try self.operations.submit(user_data);
-        self.metadata[id.slot] = .{ .id = id, .kind = kind, .socket = socket };
+        const meta = &self.metadata[id.slot];
+        meta.reset();
+        meta.id = id;
+        meta.kind = kind;
+        meta.socket = socket;
         return id;
     }
 
     fn rejectOperation(self: *Self, id: OperationId) void {
         self.operations.rejectSubmission(id) catch unreachable;
-        self.metadata[id.slot] = .{};
+        self.metadata[id.slot].reset();
     }
 
     fn metaFor(self: *Self, id: OperationId) ?*Meta {
@@ -601,6 +620,97 @@ test "uring TCP accepts connects transfers data and reports peer EOF" {
     const eof = try waitCompletion(&loop);
     try std.testing.expectEqual(ReadResult.eof, eof.result.read);
     try loop.release(eof.id);
+}
+
+test "uring single operation slot resets canceled state and sockaddr capacity across reuse" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    var loop = try Loop.init(std.testing.allocator, .{
+        .max_sockets = 4,
+        .max_operations = 1,
+        .event_batch = 1,
+    });
+    defer loop.deinit() catch unreachable;
+    var peer = try Loop.init(std.testing.allocator, .{
+        .max_sockets = 4,
+        .max_operations = 1,
+        .event_batch = 1,
+    });
+    defer peer.deinit() catch unreachable;
+    const listener = try loop.listen(try tcp.parseAddress("::1", 0), .{});
+    defer loop.close(listener) catch unreachable;
+    const peer_listener = try peer.listen(try tcp.parseAddress("127.0.0.1", 0), .{});
+    defer peer.close(peer_listener) catch unreachable;
+
+    for (0..3) |_| {
+        // IPv4 connect leaves a shorter sockaddr than the subsequent IPv6 accept
+        // requires. A stale input length would truncate the returned peer address.
+        const connect_id = try loop.submitConnect(try peer.localAddress(peer_listener), 101);
+        const connected = try waitCompletion(&loop);
+        try loop.release(connected.id);
+        const outgoing = connected.result.connected;
+        defer loop.close(outgoing) catch unreachable;
+        try std.testing.expectEqual(connect_id, connected.id);
+        try std.testing.expectEqual(@as(usize, 101), connected.user_data);
+        const peer_accept_id = try peer.submitAccept(peer_listener, 102);
+        const peer_accepted = try waitCompletion(&peer);
+        try peer.release(peer_accepted.id);
+        const outgoing_peer = peer_accepted.result.accepted.stream;
+        defer peer.close(outgoing_peer) catch unreachable;
+        try std.testing.expectEqual(peer_accept_id, peer_accepted.id);
+
+        const canceled_accept_id = try loop.submitAccept(listener, 103);
+        try loop.cancel(canceled_accept_id);
+        const canceled_accept = try waitCompletion(&loop);
+        try loop.release(canceled_accept.id);
+        try std.testing.expectEqual(canceled_accept_id, canceled_accept.id);
+        try std.testing.expectEqual(Result.cancelled, canceled_accept.result);
+        try std.testing.expectEqual(@as(usize, 103), canceled_accept.user_data);
+
+        const peer_connect_id = try peer.submitConnect(try loop.localAddress(listener), 104);
+        const peer_connected = try waitCompletion(&peer);
+        try peer.release(peer_connected.id);
+        const incoming_peer = peer_connected.result.connected;
+        defer peer.close(incoming_peer) catch unreachable;
+        try std.testing.expectEqual(peer_connect_id, peer_connected.id);
+        const accept_id = try loop.submitAccept(listener, 105);
+        const accepted = try waitCompletion(&loop);
+        try loop.release(accepted.id);
+        const incoming = accepted.result.accepted.stream;
+        defer loop.close(incoming) catch unreachable;
+        try std.testing.expectEqual(accept_id, accepted.id);
+        try std.testing.expectEqual(@as(usize, 105), accepted.user_data);
+        try std.testing.expect(std.meta.eql(
+            try peer.localAddress(incoming_peer),
+            accepted.result.accepted.peer,
+        ));
+        try std.testing.expectError(error.InvalidHandle, loop.cancel(canceled_accept_id));
+
+        var buffer: [8]u8 = @splat(0xa5);
+        const canceled_read_id = try loop.submitRead(incoming, &buffer, 106);
+        try loop.cancel(canceled_read_id);
+        const canceled_read = try waitCompletion(&loop);
+        try loop.release(canceled_read.id);
+        try std.testing.expectEqual(canceled_read_id, canceled_read.id);
+        try std.testing.expectEqual(Result.cancelled, canceled_read.result);
+        for (buffer) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
+
+        const read_id = try loop.submitRead(incoming, &buffer, 107);
+        const write_id = try peer.submitWrite(incoming_peer, "reuse", 108);
+        const written = try waitCompletion(&peer);
+        try peer.release(written.id);
+        try std.testing.expectEqual(write_id, written.id);
+        try std.testing.expectEqual(@as(usize, 5), written.result.write);
+        const received = try waitCompletion(&loop);
+        try loop.release(received.id);
+        try std.testing.expectEqual(read_id, received.id);
+        try std.testing.expectEqual(@as(usize, 107), received.user_data);
+        try std.testing.expectEqual(@as(usize, 5), received.result.read.bytes);
+        try std.testing.expectEqualSlices(u8, "reuse", buffer[0..5]);
+        for (buffer[5..]) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
+        try std.testing.expectError(error.InvalidHandle, loop.cancel(canceled_read_id));
+        try std.testing.expectEqual(@as(?Completion, null), try loop.takeCompleted());
+        try std.testing.expectEqual(@as(?Completion, null), try peer.takeCompleted());
+    }
 }
 
 test "uring poll-first reads buffered short data before EOF and preserves guard bytes" {
