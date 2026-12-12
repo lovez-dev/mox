@@ -376,7 +376,7 @@ pub const Loop = struct {
         if (count != 0 or output.len == 0) return count;
         const drive = switch (wait) {
             .none => self.runtime.runOnce(0),
-            .forever => self.runtime.runOnce(20_000_000),
+            .forever => self.runtime.runOnce(self.foreverWait()),
             .until => |deadline| self.runtime.runOnceUntil(deadline, 20_000_000),
         };
         drive catch |err| return self.fail(err);
@@ -385,6 +385,13 @@ pub const Loop = struct {
         try self.collectNative();
         count = self.deliver(output);
         return count;
+    }
+
+    fn foreverWait(self: *const Loop) ?u64 {
+        // Native deadlines bound an otherwise indefinite wait inside IoRuntime.
+        // Workers need a fallback because their cross-thread wake can fail;
+        // pending closes must also retry native close failures without another event.
+        return if (self.worker_pending_count == 0 and self.closing_count == 0) null else 20_000_000;
     }
 
     fn resourceFor(self: *Loop, handle: t.Handle) Error!*Resource {
@@ -664,7 +671,13 @@ pub const Loop = struct {
         };
         op.state = .done;
         std.debug.assert(self.completed_count < self.completed.len);
-        self.completed[(self.completed_head + self.completed_count) % self.completed.len] = index;
+        // Subtract before adding so wrapping does not overflow, even for large capacities.
+        const before_wrap = self.completed.len - self.completed_head;
+        const tail = if (self.completed_count < before_wrap)
+            self.completed_head + self.completed_count
+        else
+            self.completed_count - before_wrap;
+        self.completed[tail] = index;
         self.completed_count += 1;
     }
 
@@ -672,7 +685,10 @@ pub const Loop = struct {
         var count: usize = 0;
         while (count < output.len and self.completed_count != 0) {
             const index = self.completed[self.completed_head];
-            self.completed_head = (self.completed_head + 1) % self.completed.len;
+            self.completed_head = if (self.completed_head == self.completed.len - 1)
+                0
+            else
+                self.completed_head + 1;
             self.completed_count -= 1;
             const op = &self.operations[index];
             const result = op.result;
@@ -871,6 +887,128 @@ pub const PollFailure = struct {
         return self.result;
     }
 };
+
+test "adapter indefinite waits stay untimed unless workers or native closes need recovery" {
+    var loop: Loop = .{};
+    try std.testing.expectEqual(@as(?u64, null), loop.foreverWait());
+    loop.worker_pending_count = 1;
+    try std.testing.expectEqual(@as(?u64, 20_000_000), loop.foreverWait());
+    loop.worker_pending_count = 2;
+    try std.testing.expectEqual(@as(?u64, 20_000_000), loop.foreverWait());
+    loop.worker_pending_count = 0;
+    try std.testing.expectEqual(@as(?u64, null), loop.foreverWait());
+    loop.closing_count = 1;
+    try std.testing.expectEqual(@as(?u64, 20_000_000), loop.foreverWait());
+    loop.worker_pending_count = 1;
+    try std.testing.expectEqual(@as(?u64, 20_000_000), loop.foreverWait());
+    loop.closing_count = 0;
+    try std.testing.expectEqual(@as(?u64, 20_000_000), loop.foreverWait());
+    loop.worker_pending_count = 0;
+    try std.testing.expectEqual(@as(?u64, null), loop.foreverWait());
+}
+
+test "adapter indefinite waits still expire native deadlines and zero polls remain nonblocking" {
+    var loop: Loop = undefined;
+    try loop.init(std.testing.allocator, .{ .operations = 2, .resources = 2 });
+    defer loop.deinit() catch unreachable;
+    var output: [1]t.Completion = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try loop.poll(&output, .none));
+    try std.testing.expectEqual(@as(usize, 0), try loop.poll(output[0..0], .forever));
+
+    const listener = try loop.listen(t.Address.loopback(0), .{});
+    const id = try loop.accept(listener, .{ .deadline = loop.now() + 1_000_000 });
+    var count: usize = 0;
+    while (count == 0) count = try loop.poll(&output, .forever);
+    try std.testing.expectEqual(id, output[0].id.?);
+    try std.testing.expectEqual(t.Status.timed_out, output[0].status);
+    try loop.close(listener, .{});
+    try (try nextResult(&loop)).check();
+}
+
+test "adapter completion queue wraps full arbitrary capacities with segmented FIFO delivery" {
+    for ([_]usize{ 1, 3, 5 }) |capacity| {
+        const operations = try std.testing.allocator.alloc(Operation, capacity);
+        defer std.testing.allocator.free(operations);
+        const completed = try std.testing.allocator.alloc(u32, capacity);
+        defer std.testing.allocator.free(completed);
+        @memset(operations, .{});
+        for (operations, 0..) |*op, index| {
+            op.next_free = if (index + 1 < capacity) @intCast(index + 1) else t.none;
+        }
+        var loop: Loop = .{
+            .operations = operations,
+            .ordinary_capacity = capacity,
+            .free_operation_head = 0,
+            .completed = completed,
+        };
+        var output: [2]t.Completion = undefined;
+        // Each round is full; segmented drains and a final singleton shift the
+        // head through non-power-of-two storage rather than resetting it to zero.
+        for (0..4) |round| {
+            for (0..capacity) |offset| {
+                const id = try loop.reserveOperation(t.invalid_handle, .work, .{
+                    .tag = round * capacity + offset,
+                });
+                loop.finish(id.index, .ok, null, offset);
+            }
+            try std.testing.expectEqual(capacity, loop.completed_count);
+            try std.testing.expectEqual(@as(usize, 0), loop.deliver(output[0..0]));
+            var delivered: usize = 0;
+            while (delivered < capacity) {
+                const count = loop.deliver(&output);
+                try std.testing.expectEqual(@min(output.len, capacity - delivered), count);
+                for (output[0..count], 0..) |result, offset| {
+                    try std.testing.expectEqual(round * capacity + delivered + offset, result.tag);
+                    try std.testing.expectEqual(delivered + offset, result.bytes);
+                }
+                delivered += count;
+            }
+            const id = try loop.reserveOperation(t.invalid_handle, .work, .{ .tag = 999 });
+            loop.finish(id.index, .ok, null, 0);
+            try std.testing.expectEqual(@as(usize, 1), loop.deliver(output[0..1]));
+            try std.testing.expectEqual(@as(usize, 999), output[0].tag);
+            try std.testing.expectEqual(@as(usize, 0), loop.completed_count);
+        }
+    }
+}
+
+test "adapter queues close behind existing results when the final borrow is delivered at wrap" {
+    var operations = [_]Operation{ .{}, .{}, .{} };
+    operations[0].next_free = 1;
+    var resources = [_]Resource{.{ .kind = .stream }};
+    var completed: [3]u32 = undefined;
+    var loop: Loop = .{
+        .operations = &operations,
+        .ordinary_capacity = 2,
+        .free_operation_head = 0,
+        .resources = &resources,
+        .completed = &completed,
+        .completed_head = 2,
+        .free_resource_head = t.none,
+    };
+    const handle: t.Handle = .{ .index = 0, .generation = 1 };
+    const borrow = try loop.reserveOperation(handle, .send, .{ .tag = 11 });
+    const unrelated = try loop.reserveOperation(t.invalid_handle, .work, .{ .tag = 22 });
+    resources[0].closing = true;
+    resources[0].close_options = .{ .tag = 33 };
+    loop.closing_count = 1;
+    loop.finish(borrow.index, .ok, null, 7);
+    loop.finish(unrelated.index, .ok, null, 0);
+
+    var output: [1]t.Completion = undefined;
+    try std.testing.expectEqual(@as(usize, 1), loop.deliver(&output));
+    try std.testing.expectEqual(@as(usize, 11), output[0].tag);
+    try std.testing.expect(resources[0].close_queued);
+    try std.testing.expectEqual(@as(usize, 2), loop.completed_count);
+    try std.testing.expectEqual(@as(usize, 1), loop.deliver(&output));
+    try std.testing.expectEqual(@as(usize, 22), output[0].tag);
+    try std.testing.expectEqual(@as(usize, 1), loop.deliver(&output));
+    try std.testing.expectEqual(t.Kind.close, output[0].kind);
+    try std.testing.expectEqual(@as(usize, 33), output[0].tag);
+    try std.testing.expectEqual(@as(usize, 0), loop.completed_count);
+    try std.testing.expectEqual(@as(usize, 0), loop.closing_count);
+    try std.testing.expectEqual(@as(u64, 2), resources[0].generation);
+}
 
 test "adapter reuses ordinary capacity only after terminal results are delivered" {
     var loop: Loop = undefined;

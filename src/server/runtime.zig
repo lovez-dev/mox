@@ -1777,6 +1777,20 @@ const Server = struct {
         }
     }
 
+    // Application timers and unsignaled control changes still need the historical
+    // 20 ms polling bound. Native operation deadlines are enforced by IoRuntime.
+    fn needsPeriodicPoll(self: *const Self, memory_pressure: bool) bool {
+        if (self.config.control != null or self.draining or self.retry_accept != 0 or
+            memory_pressure) return true;
+        for (self.connections.items) |c| {
+            if (c.transport.read_ahead_deadline != null) return true;
+            if (c.transport.closing) continue;
+            if (c.mode == .sse and c.sse.due != 0) return true;
+            if (c.mode == .websocket and c.websocket.deadline != 0) return true;
+        }
+        return false;
+    }
+
     fn run(self: *Self) !void {
         if (self.config.ready) |callback| {
             callback(try self.loop.localAddress(self.listener.?));
@@ -1796,38 +1810,42 @@ const Server = struct {
                 self.beginDrain(true);
             }
             const memory_pressure = self.budget.isUnderPressure();
-            // One snapshot bounds this pass; queued success still wins cancellation races.
-            // Sampling per connection adds linear clock overhead to every keepalive batch.
-            const poll_now = self.loop.now();
-            var poll_until = poll_now + 20_000_000;
-            for (self.connections.items) |c| {
-                if (c.transport.read_ahead_deadline != null) {
-                    if (c.readAheadDeadline(poll_now)) |deadline| {
-                        poll_until = @min(poll_until, deadline);
+            var wait: t.Wait = .forever;
+            if (self.needsPeriodicPoll(memory_pressure)) {
+                // One snapshot bounds this pass; queued success still wins cancellation races.
+                // Sampling per connection adds linear clock overhead to every keepalive batch.
+                const poll_now = self.loop.now();
+                var poll_until = poll_now + 20_000_000;
+                for (self.connections.items) |c| {
+                    if (c.transport.read_ahead_deadline != null) {
+                        if (c.readAheadDeadline(poll_now)) |deadline| {
+                            poll_until = @min(poll_until, deadline);
+                        }
+                    }
+                    // Pending receives use scratch, not idle arena storage. A
+                    // parsed request or worker still pins its arena until finish.
+                    if (memory_pressure and !c.transport.closing and c.mode == .reading and
+                        c.request_state.request == null and !c.worker.active)
+                    {
+                        _ = c.request_state.arena.reset(.free_all);
+                    }
+                    if (!c.transport.closing and c.mode == .sse and c.sse.due != 0 and
+                        self.loop.now() >= c.sse.due)
+                    {
+                        c.pumpSse() catch |err| c.closeWithError(err);
+                    }
+                    if (!c.transport.closing and c.mode == .websocket and c.websocket.deadline != 0 and
+                        self.loop.now() >= c.websocket.deadline)
+                    {
+                        c.close();
                     }
                 }
-                // Pending receives use scratch, not idle arena storage. A
-                // parsed request or worker still pins its arena until finish.
-                if (memory_pressure and !c.transport.closing and c.mode == .reading and
-                    c.request_state.request == null and !c.worker.active)
-                {
-                    _ = c.request_state.arena.reset(.free_all);
-                }
-                if (!c.transport.closing and c.mode == .sse and c.sse.due != 0 and
-                    self.loop.now() >= c.sse.due)
-                {
-                    c.pumpSse() catch |err| c.closeWithError(err);
-                }
-                if (!c.transport.closing and c.mode == .websocket and c.websocket.deadline != 0 and
-                    self.loop.now() >= c.websocket.deadline)
-                {
-                    c.close();
-                }
+                wait = .{ .until = poll_until };
             }
             var results: [128]t.Completion = undefined;
             const count = self.loop.poll(
                 &results,
-                .{ .until = poll_until },
+                wait,
             ) catch |err| {
                 const detail = self.loop.failure();
                 failure = err;
@@ -2001,6 +2019,68 @@ fn finalProxyStatus(bytes: []const u8) u16 {
         }
         offset = (std.mem.indexOfPos(u8, bytes, offset, "\r\n\r\n") orelse unreachable) + 4;
     }
+}
+
+test "server polls periodically only for application timers control and memory pressure" {
+    var server: Server = .{
+        .config = .{
+            .gpa = std.testing.allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{},
+        },
+        .loop = undefined,
+        .budget = undefined,
+        .router = undefined,
+        .admission = .{},
+    };
+    try std.testing.expect(!server.needsPeriodicPoll(false));
+    try std.testing.expect(server.needsPeriodicPoll(true));
+
+    var control: @import("control.zig").ServerControl = .{};
+    server.config.control = &control;
+    try std.testing.expect(server.needsPeriodicPoll(false));
+    server.config.control = null;
+    server.draining = true;
+    try std.testing.expect(server.needsPeriodicPoll(false));
+    server.draining = false;
+    server.retry_accept = 1;
+    try std.testing.expect(server.needsPeriodicPoll(false));
+    server.retry_accept = 0;
+    try std.testing.expect(!server.needsPeriodicPoll(false));
+
+    // Only initialized timer and transport fields are inspected by the selector.
+    var connection: Server.Connection = .{
+        .server = &server,
+        .transport = .{ .handle = null },
+        .request_state = undefined,
+    };
+    var connections = [_]*Server.Connection{&connection};
+    server.connections = .empty;
+    server.connections.items = &connections;
+    server.connections.capacity = connections.len;
+    try std.testing.expect(!server.needsPeriodicPoll(false));
+    connection.transport.read_ahead_deadline = 1;
+    try std.testing.expect(server.needsPeriodicPoll(false));
+    connection.transport.read_ahead_deadline = null;
+
+    connection.sse.due = 1;
+    connection.websocket.deadline = 1;
+    try std.testing.expect(!server.needsPeriodicPoll(false));
+    connection.mode = .sse;
+    try std.testing.expect(server.needsPeriodicPoll(false));
+    connection.sse.due = 0;
+    try std.testing.expect(!server.needsPeriodicPoll(false));
+    connection.mode = .websocket;
+    try std.testing.expect(server.needsPeriodicPoll(false));
+    connection.websocket.deadline = 0;
+    try std.testing.expect(!server.needsPeriodicPoll(false));
+
+    connection.sse.due = 1;
+    connection.websocket.deadline = 1;
+    connection.transport.closing = true;
+    try std.testing.expect(!server.needsPeriodicPoll(false));
+    connection.mode = .sse;
+    try std.testing.expect(!server.needsPeriodicPoll(false));
 }
 
 test "proxy observation skips informational status heads" {
