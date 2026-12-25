@@ -35,6 +35,9 @@ jobs:
         run: zig fmt --check build.zig build.zig.zon build src tools examples tests io-core bench
       - name: Check and test HTTP framework
         run: zig build check test http-smoke-server -Doptimize=ReleaseSafe -j2 --summary all
+      - name: Check generated protocol round trips
+        if: runner.os == 'Linux'
+        run: zig build test-protocols --fuzz=1K -j2 --summary all
       - name: Test public embed build helper
         working-directory: examples/io/embed
         run: zig build run -Doptimize=ReleaseSafe -j2 --summary all

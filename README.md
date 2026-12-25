@@ -103,6 +103,12 @@ zig build check test
 zig build check test -Doptimize=ReleaseSafe
 ```
 
+The test suite replays HTTP, multipart, proxy and WebSocket round trips with fixed
+fragment sizes and payload lengths from 0 to 255 bytes. Run just these checks with
+`zig build test-protocols`. On Linux, `zig build test-protocols --fuzz=1K -j2` also
+varies binary payloads, masks and split points, as in CI. Zig 0.17.1 does not support
+`--fuzz` on Windows.
+
 Exercise HTTP, WebSocket, SSE, disk files, proxying, worker callbacks and shutdown over real TCP:
 
 ```sh

@@ -39,6 +39,14 @@ pub fn build(b: *std.Build) void {
     const unit_tests = b.addTest(.{ .name = "mox-tests", .root_module = mox });
     check.dependOn(&unit_tests.step);
     test_step.dependOn(&runTests(b, unit_tests).step);
+    const protocol_tests = b.addTest(.{
+        .name = "protocol-roundtrip-tests",
+        .root_module = mox,
+        .filters = &.{"protocol round trips"},
+    });
+    b.step("test-protocols", "Replay generated HTTP and WebSocket messages").dependOn(
+        &runTests(b, protocol_tests).step,
+    );
     const compile_tests = b.step("test-compile", "Compile HTTP tests without running them");
     compile_tests.dependOn(&unit_tests.step);
     const transport_tests = b.addTest(.{ .name = "http-transport-tests", .root_module = io });

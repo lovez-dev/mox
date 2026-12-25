@@ -31,6 +31,7 @@ test {
     _ = @import("server/proxy_protocol.zig");
     _ = @import("server/proxy_framing.zig");
     _ = @import("websocket/protocol.zig");
+    _ = @import("protocol_roundtrip_test.zig");
 }
 
 test "mox.io exposes the integrated address types" {
