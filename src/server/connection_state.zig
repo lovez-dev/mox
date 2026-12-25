@@ -129,8 +129,12 @@ pub const Worker = struct {
 
 pub const FileTransfer = struct {
     handle: ?t.Handle = null,
+    /// Number of bytes sent for the selected representation (the full file unless a range is used).
     size: u64 = 0,
+    /// Original file size, used for range validation and Content-Range.
+    total_size: u64 = 0,
     offset: u64 = 0,
+    start_offset: u64 = 0,
 };
 
 pub const WebSocketSession = struct {

@@ -1061,6 +1061,213 @@ const Server = struct {
             return;
         }
 
+        fn formatHttpDate(buffer: *[29]u8, seconds: i64) []const u8 {
+            const clamped: u64 = @intCast(std.math.clamp(seconds, 0, 253402300799));
+            const epoch: std.time.epoch.EpochSeconds = .{ .secs = clamped };
+            const epoch_day = epoch.getEpochDay();
+            const year_day = epoch_day.calculateYearDay();
+            const month_day = year_day.calculateMonthDay();
+            const day_seconds = epoch.getDaySeconds();
+            const weekdays = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+            const months = [_][]const u8{
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            };
+            return std.fmt.bufPrint(
+                buffer,
+                "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT",
+                .{
+                    weekdays[(epoch_day.day + 4) % 7],
+                    @as(u8, month_day.day_index) + 1,
+                    months[@as(usize, month_day.month.numeric() - 1)],
+                    year_day.year,
+                    day_seconds.getHoursIntoDay(),
+                    day_seconds.getMinutesIntoHour(),
+                    day_seconds.getSecondsIntoMinute(),
+                },
+            ) catch unreachable;
+        }
+
+        fn parseHttpDate(value: []const u8) ?i64 {
+            var parts = std.mem.splitScalar(u8, value, ' ');
+            const weekday = parts.next() orelse return null;
+            const day_text = parts.next() orelse return null;
+            const month_text = parts.next() orelse return null;
+            const year_text = parts.next() orelse return null;
+            const time_text = parts.next() orelse return null;
+            if (parts.next() != null or weekday.len != 4 or !std.mem.eql(u8, weekday[3..], ",") or time_text.len < 3 or
+                !std.mem.eql(u8, time_text[time_text.len - 3 ..], "GMT")) return null;
+
+            const day = std.fmt.parseInt(u8, day_text, 10) catch return null;
+            const year = std.fmt.parseInt(u16, year_text, 10) catch return null;
+            if (day == 0 or year < 1970 or month_text.len != 3 or time_text.len != 12) return null;
+            const month_names = [_][]const u8{
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            };
+            var month: u8 = 0;
+            for (month_names, 0..) |name, index| {
+                if (std.mem.eql(u8, name, month_text)) {
+                    month = @intCast(index + 1);
+                    break;
+                }
+            }
+            if (month == 0 or time_text[2] != ':' or time_text[5] != ':' or
+                !std.ascii.isDigit(time_text[0]) or !std.ascii.isDigit(time_text[1]) or
+                !std.ascii.isDigit(time_text[3]) or !std.ascii.isDigit(time_text[4]) or
+                !std.ascii.isDigit(time_text[6]) or !std.ascii.isDigit(time_text[7])) return null;
+            const hour = std.fmt.parseInt(u8, time_text[0..2], 10) catch return null;
+            const minute = std.fmt.parseInt(u8, time_text[3..5], 10) catch return null;
+            const second = std.fmt.parseInt(u8, time_text[6..8], 10) catch return null;
+            if (hour > 23 or minute > 59 or second > 59) return null;
+
+            var days: i64 = 0;
+            var current_year: u16 = 1970;
+            while (current_year < year) : (current_year += 1) {
+                days += if (std.time.epoch.isLeapYear(current_year)) 366 else 365;
+            }
+            var current_month: u8 = 1;
+            while (current_month < month) : (current_month += 1) {
+                days += std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(current_month)));
+            }
+            if (day > std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(month)))) return null;
+            days += @as(i64, day) - 1;
+            return days * 86400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + second;
+        }
+
+        fn etagMatches(value: []const u8, etag: []const u8) bool {
+            var values = std.mem.splitScalar(u8, value, ',');
+            while (values.next()) |candidate_raw| {
+                const candidate = std.mem.trim(u8, candidate_raw, " \t");
+                if (std.mem.eql(u8, candidate, "*") or std.mem.eql(u8, candidate, etag)) return true;
+                if (candidate.len > 2 and std.mem.startsWith(u8, candidate, "W/") and
+                    std.mem.eql(u8, candidate[2..], etag)) return true;
+            }
+            return false;
+        }
+
+        fn addFileHeaders(c: *Connection, info: t.FileInfo) ![]const u8 {
+            var etag_buffer: [64]u8 = undefined;
+            const etag = std.fmt.bufPrint(
+                &etag_buffer,
+                "\"{x}-{x}\"",
+                .{ info.size, @as(u64, @intCast(@max(info.modified.seconds, 0))) },
+            ) catch unreachable;
+            var date_buffer: [29]u8 = undefined;
+            const last_modified = formatHttpDate(&date_buffer, info.modified.seconds);
+            const arena_allocator = c.request_state.arena.allocator();
+            const owned_etag = try arena_allocator.dupe(u8, etag);
+
+            const generated_count: usize = 3;
+            const generated_headers = try c.request_state.arena.allocator().alloc(
+                response_types.Header,
+                c.request_state.response.headers.len + generated_count,
+            );
+            @memcpy(generated_headers[0..c.request_state.response.headers.len], c.request_state.response.headers);
+            var index = c.request_state.response.headers.len;
+            generated_headers[index] = .{ .name = "etag", .value = owned_etag };
+            index += 1;
+            generated_headers[index] = .{ .name = "last-modified", .value = try c.request_state.arena.allocator().dupe(u8, last_modified) };
+            index += 1;
+            generated_headers[index] = .{ .name = "accept-ranges", .value = "bytes" };
+            c.request_state.response.headers = generated_headers;
+            return owned_etag;
+        }
+
+        fn prepareFile(c: *Connection, info: t.FileInfo) !void {
+            const request = c.request_state.request.?;
+            const etag = try c.addFileHeaders(info);
+            if (request.header("if-none-match")) |value| {
+                if (etagMatches(value, etag)) {
+                    c.request_state.response.status = .not_modified;
+                    c.file.size = 0;
+                    c.file.offset = 0;
+                    return;
+                }
+            } else if (request.header("if-modified-since")) |value| {
+                if (parseHttpDate(value)) |since| {
+                    if (info.modified.seconds <= since) {
+                        c.request_state.response.status = .not_modified;
+                        c.file.size = 0;
+                        c.file.offset = 0;
+                        return;
+                    }
+                }
+            }
+
+            c.file.total_size = info.size;
+            c.file.size = info.size;
+            c.file.offset = 0;
+            c.file.start_offset = 0;
+            if (request.header("range")) |value| {
+                if (!std.mem.startsWith(u8, value, "bytes=") or std.mem.indexOfScalar(u8, value[6..], ',') != null) {
+                    c.request_state.response.status = .range_not_satisfiable;
+                    c.request_state.response.headers = try c.addUnsatisfiableRange(info.size);
+                    c.file.size = 0;
+                    return;
+                }
+                const spec = value[6..];
+                const dash = std.mem.indexOfScalar(u8, spec, '-') orelse {
+                    c.request_state.response.status = .range_not_satisfiable;
+                    c.request_state.response.headers = try c.addUnsatisfiableRange(info.size);
+                    c.file.size = 0;
+                    return;
+                };
+                const start_text = std.mem.trim(u8, spec[0..dash], " \t");
+                const end_text = std.mem.trim(u8, spec[dash + 1 ..], " \t");
+                var start: u64 = 0;
+                var end: u64 = info.size;
+                if (start_text.len == 0) {
+                    const suffix = std.fmt.parseInt(u64, end_text, 10) catch 0;
+                    if (suffix == 0 or info.size == 0) {
+                        c.request_state.response.status = .range_not_satisfiable;
+                        c.request_state.response.headers = try c.addUnsatisfiableRange(info.size);
+                        c.file.size = 0;
+                        return;
+                    }
+                    start = if (suffix >= info.size) 0 else info.size - suffix;
+                    end = info.size - 1;
+                } else {
+                    start = std.fmt.parseInt(u64, start_text, 10) catch info.size;
+                    if (start >= info.size) {
+                        c.request_state.response.status = .range_not_satisfiable;
+                        c.request_state.response.headers = try c.addUnsatisfiableRange(info.size);
+                        c.file.size = 0;
+                        return;
+                    }
+                    if (end_text.len != 0) end = std.fmt.parseInt(u64, end_text, 10) catch info.size;
+                    if (end < start) {
+                        c.request_state.response.status = .range_not_satisfiable;
+                        c.request_state.response.headers = try c.addUnsatisfiableRange(info.size);
+                        c.file.size = 0;
+                        return;
+                    }
+                    end = @min(end, info.size - 1);
+                }
+                c.file.offset = start;
+                c.file.start_offset = start;
+                c.file.size = end - start + 1;
+                c.request_state.response.status = .partial_content;
+                c.request_state.response.headers = try c.addContentRange(start, end, info.size);
+            }
+        }
+        fn addUnsatisfiableRange(c: *Connection, total: u64) ![]const response_types.Header {
+            const arena_allocator = c.request_state.arena.allocator();
+            const range_headers = try arena_allocator.alloc(response_types.Header, c.request_state.response.headers.len + 1);
+            @memcpy(range_headers[0..c.request_state.response.headers.len], c.request_state.response.headers);
+            const value = try std.fmt.allocPrint(arena_allocator, "bytes */{d}", .{total});
+            range_headers[range_headers.len - 1] = .{ .name = "content-range", .value = value };
+            return range_headers;
+        }
+
+        fn addContentRange(c: *Connection, start: u64, end: u64, total: u64) ![]const response_types.Header {
+            const arena_allocator = c.request_state.arena.allocator();
+            const range_headers = try arena_allocator.alloc(response_types.Header, c.request_state.response.headers.len + 1);
+            @memcpy(range_headers[0..c.request_state.response.headers.len], c.request_state.response.headers);
+            const value = try std.fmt.allocPrint(arena_allocator, "bytes {d}-{d}/{d}", .{ start, end, total });
+            range_headers[range_headers.len - 1] = .{ .name = "content-range", .value = value };
+            return range_headers;
+        }
         fn afterSend(c: *Connection) !void {
             if (c.batch.len != 0) {
                 const close_after = c.batch.close_after;
@@ -1121,7 +1328,7 @@ const Server = struct {
                     try c.flush();
                 },
                 .file => {
-                    if (c.headOnly() or c.file.offset == c.file.size) {
+                    if (c.headOnly() or c.file.offset - c.file.start_offset == c.file.size) {
                         c.closeHandle(&c.file.handle);
                         try c.finish();
                         return;
@@ -1129,7 +1336,7 @@ const Server = struct {
 
                     const length: usize = @intCast(@min(
                         c.transport.response_buffer.len,
-                        c.file.size - c.file.offset,
+                        c.file.size - (c.file.offset - c.file.start_offset),
                     ));
                     _ = try c.server.loop.readAt(
                         c.file.handle.?,
@@ -1609,13 +1816,12 @@ const Server = struct {
                         try c.fail(.not_found);
                         return;
                     }
-                    c.file.size = result.file_info.size;
-                    c.file.offset = 0;
+                    try c.prepareFile(result.file_info);
                     try c.headers(c.request_state.response, c.file.size, false);
                     try c.flush();
                 },
                 .read => {
-                    if (result.bytes == 0 or result.bytes > c.file.size - c.file.offset) {
+                    if (result.bytes == 0 or result.bytes > c.file.size - (c.file.offset - c.file.start_offset)) {
                         c.close();
                         return;
                     }
