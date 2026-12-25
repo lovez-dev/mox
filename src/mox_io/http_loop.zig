@@ -1409,7 +1409,9 @@ test "adapter drains a large send completely before delivering exactly one close
     try loop.init(std.testing.allocator, .{ .operations = 4, .resources = 4 });
     defer loop.deinit() catch unreachable;
     const pair = try testConnectedPair(&loop);
-    try testLimitSocketBuffer(&loop, pair.client, .send);
+
+    // Force partial writes without reducing SO_SNDBUF to one write. On FreeBSD,
+    // waiting for a delayed ACK per chunk can exhaust the test deadline.
     loop.test_write_limit = 8192;
     const payload = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
     defer std.testing.allocator.free(payload);
@@ -1425,6 +1427,10 @@ test "adapter drains a large send completely before delivering exactly one close
     var sends: usize = 0;
     var closes: usize = 0;
     var eof = false;
+    errdefer std.debug.print(
+        "Drain failed: received={d}/{d}, sends={d}, closes={d}, eof={}\n",
+        .{ received, payload.len, sends, closes, eof },
+    );
     var output: [4]t.Completion = undefined;
     while (!eof or closes == 0) {
         if (loop.now() >= deadline) return error.TestTimedOut;
