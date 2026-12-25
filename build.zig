@@ -43,6 +43,8 @@ pub fn build(b: *std.Build) void {
         .name = "protocol-roundtrip-tests",
         .root_module = mox,
         .filters = &.{"protocol round trips"},
+        // Zig 0.17.1's x86_64 Debug backend omits the coverage tables required by --fuzz.
+        .use_llvm = true,
     });
     b.step("test-protocols", "Replay generated HTTP and WebSocket messages").dependOn(
         &runTests(b, protocol_tests).step,
