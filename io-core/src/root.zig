@@ -7,15 +7,16 @@ const runtime = @import("runtime.zig");
 const udp = @import("udp.zig");
 const tcp = @import("tcp.zig");
 const backend_selection = @import("backend.zig");
-const iocp = @import("backends/iocp.zig");
-const kqueue = @import("backends/kqueue.zig");
-const epoll = @import("backends/epoll.zig");
 pub const native = @import("native.zig");
 
 /// Selects a native backend identity and reports its implemented capabilities.
 pub const backend = backend_selection;
 
-/// Native poller primitives; raw OS handles and operation lifetimes remain caller-owned.
+/// Platform-specific pollers, event buffers, registration options and errors.
+/// Pollers do not own registered handles or the storage backing submitted operations.
+pub const epoll = @import("backends/epoll.zig");
+pub const iocp = @import("backends/iocp.zig");
+pub const kqueue = @import("backends/kqueue.zig");
 pub const EpollPoller = epoll.Poller;
 pub const IocpPoller = iocp.Poller;
 pub const KqueuePoller = kqueue.Poller;
@@ -73,4 +74,57 @@ test "public root exposes bounded resources and native poller selection" {
     try @import("std").testing.expect(@hasDecl(@This(), "KqueuePoller"));
     try @import("std").testing.expect(@hasDecl(@This(), "NativeLoop"));
     try @import("std").testing.expect(@hasDecl(native, "Loop"));
+}
+
+test "public pollers accept caller-owned event buffers and report wakes" {
+    const std = @import("std");
+    const mox = @This();
+    if (comptime mox.iocp.supported) {
+        const options: mox.iocp.Options = .{};
+        var poller = try mox.IocpPoller.init(options);
+        defer poller.deinit();
+        var events: [1]mox.iocp.Completion = undefined;
+        try poller.postWake(42);
+        try std.testing.expectEqual(1, try poller.poll(std.time.ns_per_s, &events));
+        try std.testing.expect(events[0].isWake());
+        try std.testing.expectEqual(42, events[0].key);
+    } else if (comptime mox.epoll.is_supported) {
+        var poller = try mox.EpollPoller.init(std.testing.allocator, 1);
+        defer poller.deinit();
+        var events: [1]mox.epoll.Event = undefined;
+        try poller.wake();
+        const ready = try poller.poll(std.time.ns_per_s, &events);
+        try std.testing.expectEqual(1, ready.len);
+        try std.testing.expect(ready[0].wakeup);
+    } else if (comptime mox.kqueue.is_supported) {
+        var poller = try mox.KqueuePoller.init(std.testing.allocator, 1);
+        defer poller.deinit();
+        var events: [1]mox.kqueue.Event = undefined;
+        try poller.wake();
+        try std.testing.expectEqual(1, try poller.poll(std.time.ns_per_s, &events));
+        try std.testing.expect(events[0].wakeup);
+    } else return error.SkipZigTest;
+}
+
+test "stopped runtime retains caller-owned sockets until explicit close" {
+    const std = @import("std");
+    if (!native.is_supported) return error.SkipZigTest;
+    var owner = try IoRuntime.init(std.testing.allocator, .{
+        .io = .{ .max_sockets = 2, .max_operations = 2, .event_batch = 128 },
+        .ready_capacity = 1,
+    });
+    defer owner.deinit() catch unreachable;
+    const address = try native.Address.parse("127.0.0.1", 0);
+    {
+        const listener = try owner.listen(address, .{});
+        defer owner.close(listener) catch unreachable;
+        try owner.beginShutdown();
+        try std.testing.expectEqual(IoRuntime.State.stopped, owner.state());
+        try std.testing.expectError(error.Closed, owner.listen(address, .{}));
+        try std.testing.expectError(error.OpenSockets, owner.deinit());
+        try std.testing.expectEqual(IoRuntime.State.stopped, owner.state());
+        _ = try owner.localAddress(listener);
+    }
+    try owner.deinit();
+    try std.testing.expectEqual(IoRuntime.State.deinitialized, owner.state());
 }

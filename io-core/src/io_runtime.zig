@@ -36,7 +36,14 @@ fn RuntimeWithNative(comptime backend: type) type {
             deadline_ns: ?u64 = null,
         };
 
-        pub const State = enum { running, draining, stopped, deinitialized };
+        pub const State = enum {
+            running,
+            draining,
+            /// Tasks and operations are drained. Caller-owned sockets can still be open.
+            stopped,
+            /// deinit succeeded and released the runtime's storage.
+            deinitialized,
+        };
         pub const Task = scheduler_module.Scheduler.Task;
         pub const Completion = backend.Completion;
         pub const Error = backend.Error || clock_module.Error || error{
@@ -217,6 +224,7 @@ fn RuntimeWithNative(comptime backend: type) type {
             meta.cancellation_due = false;
         }
 
+        /// Close a listener or stream, including after shutdown reaches .stopped.
         pub fn close(self: *Self, socket: backend.Socket) Error!void {
             if (self.lifecycle == .deinitialized) return error.Closed;
             return self.loop.close(socket);
@@ -320,8 +328,9 @@ fn RuntimeWithNative(comptime backend: type) type {
         }
 
         /// Freezes admission and requests cancellation of every undelivered operation.
-        /// Continue driving until all completions arrive, close all owned sockets, then
-        /// release completions and deinit. Queued callbacks still run during draining.
+        /// Drive queued tasks and release each completion until .stopped. Shutdown does
+        /// not close sockets: close them before deinit, including any newly delivered
+        /// accepted or connected streams. OpenSockets leaves the runtime usable for cleanup.
         /// Repeated calls retry cancellations that previously failed.
         pub fn beginShutdown(self: *Self) Error!void {
             if (self.lifecycle == .deinitialized) return error.Closed;

@@ -33,8 +33,8 @@ pub const ListenOptions = struct {
 pub const Options = struct {
     max_sockets: usize = 1024,
     max_operations: usize = 4096,
-    /// One dequeue per runOnce, at most iocp.max_batch (64) packets.
-    event_batch: usize = 64,
+    /// Maximum packets per runOnce. Only the first IOCP dequeue may wait.
+    event_batch: usize = 128,
 };
 pub const ReadResult = union(enum) { bytes: usize, eof };
 pub const Result = union(enum) {
@@ -165,6 +165,7 @@ const WindowsLoop = struct {
     sockets: []SocketSlot,
     operations: OperationTable,
     meta: []Meta,
+    event_batch: usize,
     events: []iocp.Completion,
     active: bool = true,
 
@@ -173,7 +174,7 @@ const WindowsLoop = struct {
     pub fn init(allocator: std.mem.Allocator, options: Options) InitError!WindowsLoop {
         if (options.max_sockets == 0 or options.max_sockets > std.math.maxInt(u32) or
             options.max_operations == 0 or options.event_batch == 0 or
-            options.event_batch > iocp.max_batch)
+            options.event_batch > std.math.maxInt(i32))
         {
             return error.InvalidOptions;
         }
@@ -193,7 +194,8 @@ const WindowsLoop = struct {
         const meta = try allocator.alloc(Meta, options.max_operations);
         errdefer allocator.free(meta);
         @memset(meta, .{});
-        const events = try allocator.alloc(iocp.Completion, options.event_batch);
+        const batch_capacity = @min(options.event_batch, iocp.max_batch);
+        const events = try allocator.alloc(iocp.Completion, batch_capacity);
         errdefer allocator.free(events);
         var operations = try OperationTable.init(allocator, options.max_operations);
         errdefer operations.deinit() catch unreachable;
@@ -206,6 +208,7 @@ const WindowsLoop = struct {
             .sockets = sockets,
             .operations = operations,
             .meta = meta,
+            .event_batch = options.event_batch,
             .events = events,
         };
     }
@@ -497,27 +500,30 @@ const WindowsLoop = struct {
     }
 
     /// Returns zero without polling while completions await takeCompleted. Otherwise
-    /// performs one bounded dequeue: null waits indefinitely, zero polls, positive
-    /// nanoseconds round up to milliseconds. All dequeued entries are processed even
-    /// if malformed; an error never discards the remaining entries in a removed batch.
+    /// only the first dequeue may wait: null waits indefinitely, zero polls, positive
+    /// nanoseconds round up to milliseconds. Drain full batches without extending that wait.
     pub fn runOnce(self: *WindowsLoop, timeout_ns: ?u64) Error!usize {
         try self.ensureActive();
         if (self.operations.counts().completed != 0) {
             return 0;
         }
-        const count = try self.poller.poll(timeout_ns, self.events);
-        var first_error: ?Error = null;
-        for (self.events[0..count]) |event| {
-            self.retire(event) catch |err| {
-                if (first_error == null) {
-                    first_error = err;
-                }
-            };
+        var total: usize = 0;
+        while (total < self.event_batch) {
+            const capacity = @min(self.events.len, self.event_batch - total);
+            const wait = if (total == 0) timeout_ns else 0;
+            const count = try self.poller.poll(wait, self.events[0..capacity]);
+            // Never abandon packets already removed from the port on a retirement error.
+            var first_error: ?Error = null;
+            for (self.events[0..count]) |event| {
+                self.retire(event) catch |err| {
+                    first_error = first_error orelse err;
+                };
+            }
+            if (first_error) |err| return err;
+            total += count;
+            if (count < capacity) break;
         }
-        if (first_error) |err| {
-            return err;
-        }
-        return count;
+        return total;
     }
 
     pub fn takeCompleted(self: *WindowsLoop) Error!?Completion {
@@ -1086,6 +1092,22 @@ test "explicit closeAll drains reserved accept sockets without early completion"
     try loop.deinit();
 }
 
+test "event budget spans IOCP dequeues and leaves excess packets queued" {
+    if (comptime !is_supported) return error.SkipZigTest;
+    const budget = 2 * iocp.max_batch + 1;
+    var loop = try Loop.init(std.testing.allocator, .{
+        .max_sockets = 1,
+        .max_operations = 1,
+        .event_batch = budget,
+    });
+    defer loop.deinit() catch unreachable;
+
+    for (0..budget + 1) |_| try loop.wake();
+    try std.testing.expectEqual(budget, try loop.runOnce(0));
+    try std.testing.expectEqual(1, try loop.runOnce(0));
+    try std.testing.expectEqual(0, try loop.runOnce(0));
+}
+
 test "init is bounded rejects invalid sizes and cleans every allocator failure" {
     if (comptime !is_supported) {
         return error.SkipZigTest;
@@ -1094,7 +1116,7 @@ test "init is bounded rejects invalid sizes and cleans every allocator failure" 
         .max_sockets = 0,
     }));
     try std.testing.expectError(error.InvalidOptions, Loop.init(std.testing.allocator, .{
-        .event_batch = iocp.max_batch + 1,
+        .event_batch = std.math.maxInt(i32) + 1,
     }));
     try std.testing.expectError(error.SizeOverflow, Loop.init(std.testing.allocator, .{
         .max_operations = std.math.maxInt(usize),

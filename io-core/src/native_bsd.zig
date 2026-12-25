@@ -222,7 +222,9 @@ const BsdLoop = struct {
         errdefer allocator.free(operation_meta);
         @memset(operation_meta, .{});
 
-        const events = try allocator.alloc(kqueue.Event, options.event_batch);
+        // The poller cannot produce more events than its registration capacity.
+        const batch_capacity = @min(options.event_batch, options.max_sockets);
+        const events = try allocator.alloc(kqueue.Event, batch_capacity);
         errdefer allocator.free(events);
 
         var poller = try kqueue.Poller.init(allocator, options.max_sockets);

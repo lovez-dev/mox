@@ -27,6 +27,13 @@ Linux requires kernel 5.19 or newer with io_uring enabled and permission to crea
 RECV uses `IORING_RECVSEND_POLL_FIRST`. Initialization errors are surfaced when rings
 are unavailable; the loop never silently falls back to epoll.
 The separate epoll implementation remains available as a low-level module.
+
+`native.Options.event_batch` (`IoRuntime.Options.io.event_batch`) limits native events per
+`runOnce`, not outstanding operations. All supported platforms default to 128 and accept
+1 through 2,147,483,647. A drive can process fewer events. Windows reuses a buffer of at most
+64 packets for successive IOCP dequeues; only the first may wait. Set 64 to retain the previous
+Windows limit. On kqueue, the poller's registration capacity also bounds the batch.
+
 `submitConnect(address, user_data)` delivers `.connected: Stream` on success; failed or cancelled
 connections retain no caller-owned socket. Successful accept/connect completions transfer a stream
 that must be closed independently of releasing the completion.
@@ -60,6 +67,21 @@ ring's `Options.avoid_iowait` defaults to `false`, so mixed/storage callers opt 
 A missing feature retains the previous wait flags and Linux 5.19 support, without retrying
 `EINVAL` or replaying submissions. No throughput or latency improvement is implied.
 
+## Low-level pollers
+
+The root poller aliases remain available. Import companion types from the same package:
+
+| Poller | Caller-owned output | Configuration | Result of `poll` |
+| --- | --- | --- | --- |
+| `mox.EpollPoller` | `[]mox.epoll.Event` | `mox.epoll.Interest` | Ready slice |
+| `mox.KqueuePoller` | `[]mox.kqueue.Event` | `mox.kqueue.Interest` | Ready count |
+| `mox.IocpPoller` | `[]mox.iocp.Completion` | `mox.iocp.Options` | Packet count |
+
+These are OS primitives, not interchangeable runtime backends. Registered handles remain
+caller-owned. On Windows, keep each `mox.iocp.Overlapped` and its buffers alive until dequeue,
+even after cancellation. The low-level IOCP poller still removes at most `mox.iocp.max_batch`
+packets per call.
+
 ## Native runtime and deadlines
 
 `mox.IoRuntime` owns a native TCP loop, a deadline heap and a bounded FIFO task scheduler.
@@ -81,15 +103,17 @@ Expiry never releases borrowed buffers early. Deadlines are observed while drivi
 callback execution and OS cancellation may delay delivery.
 
 `beginShutdown()` freezes new I/O and tasks, requests cancellation, and retains queued callbacks
-for draining. Continue driving and consuming/releasing completions, close every owned socket,
-then call `deinit()`. Destruction refuses outstanding operations, sockets, or tasks. Tasks can
-enqueue more tasks while running, subject to capacity and the per-drive budget; recursive driving
-or destruction inside a callback returns `Reentrant`.
+for draining. Keep driving and releasing completions until `.stopped`. This means operations
+and tasks are drained, **not** that sockets are closed. Call `close` on every owned listener
+and stream, including those delivered during shutdown. If `deinit()` returns `OpenSockets`,
+close the remaining sockets and retry. Only successful destruction sets `.deinitialized`.
+While running, tasks can enqueue more tasks within the queue capacity and per-drive budget.
+Recursive driving or destruction inside a callback returns `Reentrant`.
 
 Native UDP integration, DNS, TLS and a worker-thread executor remain outside this implementation.
 `UdpSocket` and the portable TCP wrappers continue to use a caller-supplied `std.Io` provider.
 
-A minimal owner-driven task cycle (run from this source tree):
+A standalone task and listener (run from this source tree):
 
 ```zig
 const std = @import("std");
@@ -101,13 +125,21 @@ fn increment(context: ?*anyopaque) void {
 }
 
 pub fn main() !void {
-    var runtime = try mox.IoRuntime.init(std.heap.page_allocator, .{});
+    var runtime = try mox.IoRuntime.init(std.heap.page_allocator, .{
+        .io = .{ .max_sockets = 2, .max_operations = 2, .event_batch = 128 },
+    });
     defer runtime.deinit() catch unreachable;
+
+    const address = try mox.native.Address.parse("127.0.0.1", 0);
+    const listener = try runtime.listen(address, .{});
+    defer runtime.close(listener) catch unreachable;
 
     var count: usize = 0;
     try runtime.enqueue(.{ .callback = increment, .context = &count });
     try runtime.runOnce(0);
     try runtime.beginShutdown();
+    // No I/O was submitted. The listener remains ours even after the task drains.
+    std.debug.assert(runtime.state() == .stopped);
     std.debug.print("completed tasks: {d}\n", .{count});
 }
 ```

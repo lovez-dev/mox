@@ -22,6 +22,8 @@ pub const ReadResult = selected.ReadResult;
 pub const Result = selected.Result;
 pub const OperationId = selected.OperationId;
 pub const Completion = selected.Completion;
+/// event_batch limits native events per drive, not socket or operation capacity.
+/// All supported targets accept 1 through maxInt(i32) and default to 128.
 pub const Options = selected.Options;
 pub const Error = selected.Error;
 pub const InitError = selected.InitError;
@@ -33,4 +35,25 @@ test "native facade exports the selected platform loop types" {
     try std.testing.expect(Address == selected.Address);
     try std.testing.expect(is_supported == (builtin.os.tag == .linux or
         builtin.os.tag == .windows or bsd.is_supported));
+}
+
+test "native event batch has portable defaults and bounds independent of socket capacity" {
+    const std = @import("std");
+    if (!is_supported) return error.SkipZigTest;
+    const limit = std.math.maxInt(i32);
+    try std.testing.expectEqual(128, (Options{}).event_batch);
+    for ([_]usize{ 0, limit + 1 }) |batch| {
+        try std.testing.expectError(error.InvalidOptions, Loop.init(.failing, .{
+            .event_batch = batch,
+        }));
+    }
+    for ([_]usize{ 1, 128, limit }) |batch| {
+        var loop = try Loop.init(std.testing.allocator, .{
+            .max_sockets = 2,
+            .max_operations = 2,
+            .event_batch = batch,
+        });
+        defer loop.deinit() catch unreachable;
+        try std.testing.expectEqual(0, try loop.runOnce(0));
+    }
 }
