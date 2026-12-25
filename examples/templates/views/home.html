@@ -1,8 +1,13 @@
 {% extends "layouts/base.html" %} {% block content %}
 <h1>{{ title }}</h1>
+<form action="/bookmarks" method="post">
+  <label>Title <input name="title" maxlength="256" required /></label>
+  <label>URL <input name="url" type="url" maxlength="256" required /></label>
+  <button type="submit">Save bookmark</button>
+</form>
 <ul>
   {% for item in items %}{% include "components/item.html" with item %}{% else %}
-  <li>No items.</li>
+  <li>No bookmarks yet.</li>
   {% endfor %}
 </ul>
 {% endblock %}

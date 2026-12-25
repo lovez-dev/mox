@@ -81,6 +81,15 @@ pub fn build(b: *std.Build) void {
         &b.addInstallArtifact(template_example, .{}).step,
     );
     check.dependOn(&template_example.step);
+    const run_templates = b.addRunArtifact(template_example);
+    b.step("run-templates", "Run the bookmark template example").dependOn(&run_templates.step);
+
+    const bookmark_tests = b.addTest(.{
+        .name = "bookmark-example-tests",
+        .root_module = template_module,
+    });
+    check.dependOn(&bookmark_tests.step);
+    test_step.dependOn(&runTests(b, bookmark_tests).step);
 
     const path_tests = b.addTest(.{
         .name = "embed-path-tests",

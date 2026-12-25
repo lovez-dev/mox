@@ -36,11 +36,14 @@ pub fn main() !void {
 }
 ```
 
-Run the [basic server](examples/basic.zig) with `zig build run`, or the
-[in-memory task board](examples/board/main.zig) with `zig build run-board`.
-Both listen on `127.0.0.1:8080` by default. Pass a different board port with
-`zig build run-board -- 8081`. The board embeds its assets and stores up to 64 tasks;
-restarting clears them. Deploy behind a TLS-terminating proxy for HTTPS.
+Run the [basic server](examples/basic.zig) with `zig build run`, the
+[task board](examples/board/main.zig) with `zig build run-board`, or the
+[bookmark form](examples/templates/main.zig) with `zig build run-templates`.
+All listen on `127.0.0.1:8080` by default. To change the board port, use
+`zig build run-board -- 8081`. The board embeds its assets and stores up to 64 tasks.
+The bookmark example accepts HTTP(S) links and redirects to the rendered list after each save.
+It holds up to 64 bookmarks including the sample link. Restarting either example resets its data.
+Deploy behind a TLS-terminating proxy for HTTPS.
 
 ## Runtime
 
