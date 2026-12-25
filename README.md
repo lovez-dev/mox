@@ -83,11 +83,16 @@ Use `Route.before_body` for authentication before upload initialization or consu
 built-in `bearerGuard(verify)` rejects unauthorized requests before body callbacks run.
 Handler middleware wraps the completed request and does not authorize earlier upload side effects.
 
-Set `blocking_handlers` to run handlers on the bounded executor. Configure connection,
-in-flight request, body, output queue and memory limits in `mox.server.Config`. Pass owned
-application data through `application_state`; keep it valid until `serve` returns and
-synchronize access from worker callbacks. `ServerControl` provides explicit shutdown and close
-requests; shutdown grants a request grace period and then waits for I/O and worker retirement.
+Set `blocking_handlers` to run route, not-found and error handlers on the bounded executor.
+The pre-body guard still runs on the event loop. If it raises an error, the worker maps it
+without invoking the route or consuming the body. Stream callbacks, including cleanup after
+built-in middleware failures, always run on the loop and must not block.
+
+Configure connection, in-flight request, body, output queue and memory limits in
+`mox.server.Config`. Pass owned application data through `application_state`; keep it valid
+until `serve` returns and synchronize access from worker callbacks. `ServerControl` provides
+explicit shutdown and close requests; shutdown grants a request grace period and then waits
+for I/O and worker retirement.
 
 Metrics, rate-limit state and request-ID state are caller-owned and must outlive every server
 borrowing them. Diagnostics and request logging are opt-in. CORS requires explicit allowed

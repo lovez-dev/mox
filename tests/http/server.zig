@@ -163,6 +163,16 @@ fn verifyUpload(ctx: *mox.server.Context, token: []const u8) !bool {
 }
 
 fn uploadError(ctx: *mox.server.Context, err: anyerror) mox.response.Response {
+    const on_loop = mox.io.sync.Thread.currentId() == state(ctx).loop_thread_id;
+    if (on_loop == state(ctx).blocking) {
+        return .{ .status = .internal_server_error, .body = "wrong error handler thread" };
+    }
+    if (err == error.OutOfMemory and std.mem.eql(u8, ctx.request.path, "/stream-failure")) {
+        // The replacement stream must survive cleanup of the discarded one.
+        var replacement = stream(ctx) catch return .{ .status = .internal_server_error };
+        replacement.status = .service_unavailable;
+        return replacement;
+    }
     if (err == error.VerifierUnavailable) {
         const upload = uploadSlot(ctx) catch return .{ .status = .internal_server_error };
         _ = upload.error_calls.fetchAdd(1, .release);
@@ -240,6 +250,7 @@ const StreamState = struct {
 const Application = struct {
     server: State,
     stream_closes: std.atomic.Value(usize) = .init(0),
+    failed_stream_closes: std.atomic.Value(usize) = .init(0),
     uploads: [32]Upload = @splat(.{}),
 };
 
@@ -256,6 +267,40 @@ fn stream(ctx: *mox.server.Context) !mox.response.Response {
         .close = StreamState.close,
     } };
 }
+
+const FailedStream = struct {
+    fn handle(ctx: *mox.server.Context) !mox.response.Response {
+        // Only the cache middleware's header allocation should fail.
+        var failing = ctx.*;
+        failing.gpa = .failing;
+        const wrapped = mox.middleware.cache(60)(produce);
+        // Recover and retry in the same dispatch. Neither failed producer may be lost.
+        return wrapped(&failing) catch |err| {
+            if (err != error.OutOfMemory) return err;
+            return wrapped(&failing);
+        };
+    }
+
+    fn produce(ctx: *mox.server.Context) !mox.response.Response {
+        return .{ .stream = .{ .state = application(ctx), .next = next, .close = close } };
+    }
+
+    fn next(_: *anyopaque, _: *mox.response.StreamWriter) !void {
+        return error.UnexpectedStreamDispatch;
+    }
+
+    fn close(ptr: *anyopaque, end: mox.response.Stream.End) void {
+        const app: *Application = @ptrCast(@alignCast(ptr));
+        if (end == .failed and mox.io.sync.Thread.currentId() == app.server.loop_thread_id) {
+            _ = app.failed_stream_closes.fetchAdd(1, .release);
+        }
+    }
+
+    fn status(ctx: *mox.server.Context) !mox.response.Response {
+        const count = application(ctx).failed_stream_closes.load(.acquire);
+        return .{ .body = try std.fmt.allocPrint(ctx.gpa, "{d}", .{count}) };
+    }
+};
 
 fn streamClosed(ctx: *mox.server.Context) !mox.response.Response {
     return .{ .body = try std.fmt.allocPrint(
@@ -406,6 +451,8 @@ pub fn main(init: std.process.Init) !void {
         .{ .method = .GET, .path = "/file", .handler = disk },
         .{ .method = .GET, .path = "/stream", .handler = stream },
         .{ .method = .GET, .path = "/stream-closed", .handler = streamClosed },
+        .{ .method = .GET, .path = "/stream-failure", .handler = FailedStream.handle },
+        .{ .method = .GET, .path = "/failed-closes", .handler = FailedStream.status },
         .{ .method = .GET, .path = "/events", .handler = sse },
         .{ .method = .GET, .path = "/events-delayed", .handler = delayedSse },
         .{ .method = .GET, .path = "/ws-closes", .handler = websocketCloseCount },

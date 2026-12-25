@@ -16,7 +16,7 @@ Windows uses IOCP; macOS and FreeBSD use kqueue. The framework integrates the sa
 | Streaming multipart uploads | `mox.multipart` with `Route.on_body` | Multipart unit tests and fragmented multipart HTTP smoke |
 | Composable middleware, CORS, headers, cache, logging and rate limits | `mox.middleware` | Middleware unit tests |
 | Bearer authentication hooks and opt-in security headers | `Route.before_body`, `mox.middleware.bearerGuard`, `bearerAuth`, `securityHeaders` | Rejected uploads have no body side effects; credential/error, policy-header and allocation-failure cleanup tests |
-| Static files, embedded resources and templates | `mox.middleware.static_files`, `mox.template` | Static/template tests, negative compilation fixtures, disk file HTTP smoke |
+| Static files, embedded resources and templates | `mox.middleware.staticDir`, `mox.template` | Static/template tests, negative compilation fixtures, disk file HTTP smoke |
 | Bounded demand-driven responses | `Response.stream` | Chunked response, HEAD and close callback HTTP smoke |
 | WebSocket text/binary, fragments, control messages and blocking workers | `mox.websocket` | Unit tests and bidirectional HTTP smoke |
 | Server-sent events | `mox.sse` | Wire-format unit tests and HTTP smoke |

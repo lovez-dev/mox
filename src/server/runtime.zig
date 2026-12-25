@@ -473,28 +473,31 @@ const Server = struct {
                 return;
             }
 
-            if (c.server.config.blocking_handlers) {
-                // Unbound Work still pins connection storage through pending; close cancels
-                // work_id.
-                c.worker.id = c.server.loop.work(
-                    .{ .context = c, .run = runHandler },
-                    c.options(),
-                ) catch |err| {
-                    if (err == error.Capacity) {
-                        return c.respond(.{
-                            .status = .service_unavailable,
-                            .body = "service unavailable",
-                        });
-                    }
-                    return err;
-                };
-                c.worker.active = true;
-                c.transport.pending += 1;
-                return;
-            }
+            if (c.server.config.blocking_handlers) return c.submitHandler(null);
             const result = try c.callHandler();
             if (result == .response and c.batching and try c.queueResponse(result.response)) return;
             try c.dispatch(result);
+        }
+
+        fn submitHandler(c: *Connection, guard_error: ?anyerror) !void {
+            // Publish the guard failure before the worker starts. It must map the error
+            // without reading the rejected body or dispatching the route.
+            c.worker.failure = guard_error;
+            c.worker.id = c.server.loop.work(
+                .{ .context = c, .run = runHandler },
+                c.options(),
+            ) catch |err| {
+                if (err == error.Capacity) {
+                    return c.respond(.{
+                        .status = .service_unavailable,
+                        .body = "service unavailable",
+                    });
+                }
+                return err;
+            };
+            // The pending work pins request storage until completion, even on cancellation.
+            c.worker.active = true;
+            c.transport.pending += 1;
         }
 
         fn readHead(c: *Connection) !bool {
@@ -585,7 +588,11 @@ const Server = struct {
                             var ctx = c.context();
                             const rejection = callback(&ctx) catch |err| {
                                 c.request_state.keep_alive = false;
-                                try c.respond(c.mapHandlerError(&ctx, err));
+                                if (c.server.config.blocking_handlers) {
+                                    try c.submitHandler(err);
+                                } else {
+                                    try c.respond(c.mapHandlerError(&ctx, err));
+                                }
                                 return false;
                             };
                             if (rejection) |response| {
@@ -782,6 +789,13 @@ const Server = struct {
 
         fn callHandler(c: *Connection) !Dispatch {
             var ctx = c.context();
+            if (c.server.config.blocking_handlers) {
+                c.worker.stream_cleanup.arena = &c.request_state.arena;
+                ctx.stream_cleanup = &c.worker.stream_cleanup;
+                if (c.worker.failure) |err| {
+                    return .{ .response = c.server.config.error_handler(&ctx, err) };
+                }
+            }
             if (c.request_state.entry) |entry| {
                 const response = entry.handler(&ctx) catch |err| {
                     if (err == error.ProxyRouteDispatchedByServer) {
@@ -1643,6 +1657,9 @@ const Server = struct {
         fn completeWorker(c: *Connection, result: t.Completion) !void {
             c.worker.active = false;
             c.worker.id = null;
+            // A discarded stream and the replacement error response have independent
+            // lifetimes. Retire the former even when shutdown overtook worker completion.
+            c.worker.stream_cleanup.drain();
             // A callback can report a specific failure even after cancellation was requested.
             const callback_failed = c.recordHandlerFailure();
             result.check() catch |err| c.recordError(err);
@@ -2687,6 +2704,8 @@ test "shutdown retains running handler storage and skips queued work across time
         released: std.atomic.Value(bool) = .init(false),
         calls: usize = 0,
         closes: usize = 0,
+        loop_id: u64,
+        failed_closes: usize = 0,
         end: ?response_types.Stream.End = null,
         path_valid: bool = false,
 
@@ -2709,9 +2728,28 @@ test "shutdown retains running handler storage and skips queued work across time
             self.entered.store(true, .release);
             while (!self.released.load(.acquire)) io.sync.Thread.yield();
             // Even after forced shutdown the callback still owns the request arena.
+            var failing = ctx.*;
+            failing.gpa = .failing;
+            const wrapped = @import("../middleware/cache.zig").cache(60)(discarded);
+            try std.testing.expectError(error.OutOfMemory, wrapped(&failing));
             const stream = try ctx.gpa.create(StreamState);
             stream.* = .{ .probe = self, .path = ctx.request.path };
             return .{ .stream = .{ .state = stream, .next = next, .close = close } };
+        }
+
+        fn discarded(ctx: *context_types.Context) !response_types.Response {
+            return .{ .stream = .{
+                .state = ctx.application_state.?,
+                .next = next,
+                .close = closeDiscarded,
+            } };
+        }
+
+        fn closeDiscarded(raw: *anyopaque, end: response_types.Stream.End) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (end == .failed and io.sync.Thread.currentId() == self.loop_id) {
+                self.failed_closes += 1;
+            }
         }
 
         fn next(_: *anyopaque, _: *response_types.StreamWriter) anyerror!void {
@@ -2727,7 +2765,7 @@ test "shutdown retains running handler storage and skips queued work across time
     };
 
     for ([_]bool{ false, true }) |expire_first| {
-        var probe: Probe = .{};
+        var probe: Probe = .{ .loop_id = io.sync.Thread.currentId() };
         Probe.canceled = 0;
         Probe.timed_out = 0;
         var collector: @import("metrics.zig").Collector = .{};
@@ -2784,6 +2822,7 @@ test "shutdown retains running handler storage and skips queued work across time
         }
         try std.testing.expectEqual(1, probe.calls);
         try std.testing.expectEqual(1, probe.closes);
+        try std.testing.expectEqual(1, probe.failed_closes);
         try std.testing.expect(probe.path_valid);
         try std.testing.expectEqual(response_types.Stream.End.cancelled, probe.end.?);
         try std.testing.expectEqual(2, if (expire_first) Probe.timed_out else Probe.canceled);

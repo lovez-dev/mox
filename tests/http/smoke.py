@@ -612,6 +612,12 @@ def large_file_and_streams(port: int, static_data: bytes) -> None:
         require(status == 200 and body == b"", "HEAD stream response is invalid")
         expect_response(wire, b"2\n")
 
+        wire.send(request("GET", "/stream-failure"))
+        expect_response(wire, b"first\nsecond\nthird\n", 503)
+        wire.send(request("GET", "/failed-closes") + request("GET", "/stream-closed"))
+        expect_response(wire, b"2")
+        expect_response(wire, b"3\n")
+
     with Wire(port) as wire:
         wire.send(request("GET", "/value/before-sse") + request("GET", "/events", close=True))
         expect_response(wire, b"value:before-sse\n")

@@ -60,11 +60,12 @@ pub fn cors(comptime opts: CorsOptions) Middleware {
                     };
 
                     const preflight = ctx.request.method == .OPTIONS;
+                    const cleanup = try @import("headers.zig").reserveCleanup(ctx);
                     var resp: Response = if (preflight) .{ .status = .no_content } else try next(
                         ctx,
                     );
                     // Until the response is returned, post-handler failures own stream cleanup.
-                    errdefer @import("headers.zig").closeFailedStream(resp);
+                    errdefer @import("headers.zig").closeFailedStream(cleanup, resp);
                     // A cached denial or same-origin response must vary as well.
                     if (!wildcard and opts.allow_origins.len > 0 and origin_value.len == 0) {
                         resp.headers = try varyOrigin(ctx.gpa, resp.headers);

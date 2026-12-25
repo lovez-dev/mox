@@ -40,9 +40,10 @@ pub fn securityHeaders(comptime options: SecurityHeadersOptions) Middleware {
         fn wrap(comptime next: Handler) Handler {
             return struct {
                 fn handle(ctx: *Context) !Response {
+                    const cleanup = try @import("headers.zig").reserveCleanup(ctx);
                     var result = try next(ctx);
                     // Until the response is returned, post-handler failures own stream cleanup.
-                    errdefer @import("headers.zig").closeFailedStream(result);
+                    errdefer @import("headers.zig").closeFailedStream(cleanup, result);
                     var extra: [5]Header = undefined;
                     var count: usize = 0;
                     if (options.nosniff) {

@@ -111,6 +111,7 @@ pub const Worker = struct {
 
     kind: Kind = .http,
     response: response_types.Response = .{},
+    stream_cleanup: @import("../middleware/headers.zig").StreamCleanup = .{},
     failure: ?anyerror = null,
     active: bool = false,
     id: ?t.OpId = null,

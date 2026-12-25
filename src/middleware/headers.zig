@@ -15,11 +15,50 @@ pub fn appendHeaders(
     return headers;
 }
 
-/// A middleware error prevents response ownership from reaching the consumer.
-/// Call through errdefer only after a successful handler return.
-pub fn closeFailedStream(result: @import("../response.zig").Response) void {
-    if (result.stream) |stream| {
-        if (stream.close) |close| close(stream.state, .failed);
+/// A handler can recover from a failed middleware chain and try another one.
+/// Reserve before calling it: a header allocation failure cannot fund its own cleanup.
+pub const StreamCleanup = struct {
+    const Stream = @import("../response.zig").Stream;
+    const Slot = struct {
+        stream: ?Stream = null,
+        next: ?*Slot = null,
+    };
+
+    // Always use the runtime arena, even if middleware substitutes a temporary allocator.
+    arena: *std.heap.ArenaAllocator = undefined,
+    first: Slot = .{},
+    head: ?*Slot = null,
+
+    pub fn drain(self: *StreamCleanup) void {
+        while (self.head) |slot| {
+            self.head = slot.next;
+            if (slot.stream) |stream| stream.close.?(stream.state, .failed);
+        }
+    }
+};
+
+pub fn reserveCleanup(ctx: *@import("../context.zig").Context) !?*StreamCleanup.Slot {
+    const queue = ctx.stream_cleanup orelse return null;
+    const slot = if (queue.head == null)
+        &queue.first
+    else
+        try queue.arena.allocator().create(StreamCleanup.Slot);
+    slot.* = .{ .next = queue.head };
+    queue.head = slot;
+    return slot;
+}
+
+/// Only the wrapper that received the response owns it during error unwinding.
+pub fn closeFailedStream(
+    slot: ?*StreamCleanup.Slot,
+    result: @import("../response.zig").Response,
+) void {
+    const stream = result.stream orelse return;
+    const close = stream.close orelse return;
+    if (slot) |reserved| {
+        reserved.stream = stream;
+    } else {
+        close(stream.state, .failed);
     }
 }
 

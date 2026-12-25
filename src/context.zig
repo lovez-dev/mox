@@ -105,6 +105,8 @@ pub const Context = struct {
     /// Borrowed configured middleware state; valid for this request only.
     rate_limit_state: ?*@import("middleware/rate_limit.zig").RateLimitState = null,
     request_ids: ?*@import("middleware/logging.zig").RequestIds = null,
+    /// Runtime-owned cleanup queue shared by context copies during worker dispatch.
+    stream_cleanup: ?*@import("middleware/headers.zig").StreamCleanup = null,
     gpa: std.mem.Allocator,
     request: *const http.Request,
 

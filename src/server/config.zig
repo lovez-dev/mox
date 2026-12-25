@@ -28,8 +28,9 @@ pub const Backend = mox_io.Backend;
 
 pub const Config = struct {
     /// Run route, not_found and error handlers on the existing I/O worker pool.
-    /// Callbacks may overlap across requests; body, stream and SSE callbacks stay
-    /// on the loop. Request storage is retained until running callbacks return.
+    /// before_body stays on the loop; its errors go to the worker without reading the body.
+    /// Callbacks may overlap across requests. Body, stream and SSE callbacks stay on the
+    /// loop. Request storage is retained until running callbacks return.
     blocking_handlers: bool = false,
     backend: Backend = .auto,
 

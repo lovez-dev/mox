@@ -114,9 +114,10 @@ pub fn requestId(comptime next: Handler) Handler {
                 .status = .service_unavailable,
                 .body = "request ID state not configured\n",
             };
+            const cleanup = try @import("headers.zig").reserveCleanup(ctx);
             var resp = try next(ctx);
             // Until the response is returned, post-handler failures own stream cleanup.
-            errdefer @import("headers.zig").closeFailedStream(resp);
+            errdefer @import("headers.zig").closeFailedStream(cleanup, resp);
             const id = sequence.next();
             const id_str = try std.fmt.allocPrint(ctx.gpa, "{d}", .{id});
             errdefer ctx.gpa.free(id_str);
