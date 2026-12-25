@@ -8,6 +8,7 @@ The child receives an upstream port and an absolute temporary static-file path.
 
 from __future__ import annotations
 
+import argparse
 import base64
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import queue
+import select
 import socket
 import struct
 import subprocess
@@ -770,6 +772,85 @@ def concurrent_clients(port: int) -> None:
         list(executor.map(client, range(12)))
 
 
+def check_quiescent(port: int) -> dict[str, int]:
+    # Read on a single connection so retries cannot create their own backlog.
+    with Wire(port) as wire:
+        deadline = time.monotonic() + 3
+        while True:
+            wire.send(request("GET", "/metrics"))
+            status, _, body = wire.response()
+            require(status == 200, f"metrics failed: {status}")
+            counts = json.loads(body)
+            # Only the probe itself should remain. Counter reads are not atomic as a group.
+            finished = counts["completed_requests"] + counts["aborted_requests"]
+            if (counts["active_conns"] == counts["active_requests"] == 1 and
+                    counts["total_requests"] == finished + 1):
+                require(counts["total_errors"] == 0, f"unexpected handler errors: {counts}")
+                return counts
+            require(time.monotonic() < deadline, f"resources did not retire: {counts}")
+            time.sleep(0.05)
+
+
+def soak(port: int, data: bytes, seconds: int) -> None:
+    """Keep traffic flowing across idle/request deadlines, then check reclamation."""
+    def traffic(until: float) -> None:
+        while time.monotonic() < until:
+            with Wire(port) as wire:
+                wire.send(request("GET", "/") + request("POST", "/echo", data[:8192]))
+                expect_response(wire, HELLO)
+                expect_response(wire, data[:8192])
+                wire.send(request("GET", "/file", close=True))
+                expect_response(wire, data)
+                wire.eof()
+            # Limit connection churn and TIME_WAIT usage even in multi-hour runs.
+            time.sleep(0.1)
+
+    def deadlines() -> None:
+        with Wire(port) as idle, Wire(port) as partial:
+            idle.send(request("GET", "/"))
+            expect_response(idle, HELLO)
+            partial.send(chunked_head("/upload/30") + b"3\r\na")
+            sockets = [idle.socket, partial.socket]
+            # Progress halfway through must not renew the absolute request deadline.
+            require(not select.select(sockets, [], [], 5)[0], "premature disconnect")
+            partial.send(b"b")
+            require(not select.select(sockets, [], [], 4)[0], "early idle or request timeout")
+            limit = time.monotonic() + 4
+            idle.deadline = partial.deadline = limit
+            idle.eof()
+            partial.eof()
+
+    start = time.monotonic()
+    end = start + seconds
+    timeouts = 0
+    half_closes = 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        while time.monotonic() < end:
+            until = min(end, time.monotonic() + 15)
+            jobs = [pool.submit(traffic, until) for _ in range(3)]
+            if until - time.monotonic() >= 11:
+                jobs.append(pool.submit(deadlines))
+                timeouts += 1
+            with Wire(port) as wire:
+                wire.send(chunked_head("/upload/31") + b"3\r\na")
+                wire.socket.shutdown(socket.SHUT_WR)
+                wire.eof()
+            half_closes += 1
+            for job in jobs:
+                job.result()
+            counts = check_quiescent(port)
+            require(counts["aborted_requests"] == timeouts + half_closes,
+                    f"unexpected abort count: {counts}")
+            print(f"SOAK elapsed={time.monotonic() - start:.1f}s "
+                  f"completed={counts['completed_requests']} aborted={counts['aborted_requests']} "
+                  "active=probe-only", flush=True)
+    for upload_id, attempts, payload in ((30, timeouts, b"ab"), (31, half_closes, b"a")):
+        wait_upload(port, upload_id, (
+            attempts, attempts, 0, attempts * len(payload), attempts * sum(payload), 0, 0,
+        ))
+    print("PASS sustained traffic, deadlines and connection retirement", flush=True)
+
+
 def shutdown(port: int, child: subprocess.Popen[bytes]) -> None:
     with ExitStack() as stack:
         idle = stack.enter_context(Wire(port))
@@ -782,6 +863,11 @@ def shutdown(port: int, child: subprocess.Popen[bytes]) -> None:
         partial.send(
             b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nx"
         )
+        # Confirm a streaming consumer has borrowed request state before shutdown.
+        # Unlike the buffered request above it must also receive exactly one deinit.
+        upload = stack.enter_context(Wire(port))
+        upload.send(chunked_head("/upload/29") + b"3\r\na")
+        wait_upload(port, 29, (1, 0, 0, 1, ord("a"), 0, 0))
         with Wire(port) as wire:
             wire.send(request("POST", "/shutdown", close=True))
             expect_response(wire, b"shutting down\n")
@@ -789,6 +875,7 @@ def shutdown(port: int, child: subprocess.Popen[bytes]) -> None:
         require(child.wait(timeout=8) == 0, "server did not exit cleanly")
         idle.eof()
         partial.eof()
+        upload.eof()
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=3):
             raise AssertionError("listener still accepts after server exit")
@@ -796,7 +883,7 @@ def shutdown(port: int, child: subprocess.Popen[bytes]) -> None:
         pass
 
 
-def run(executable: Path, *, synchronous: bool = False) -> None:
+def run(executable: Path, *, synchronous: bool = False, soak_seconds: int = 0) -> None:
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     upstream.daemon_threads = False
     upstream_thread = threading.Thread(target=upstream.serve_forever, name="smoke-upstream")
@@ -809,7 +896,8 @@ def run(executable: Path, *, synchronous: bool = False) -> None:
             with tempfile.TemporaryFile() as stderr:
                 child = subprocess.Popen(
                     [str(executable), str(upstream.server_port), str(static_path)]
-                    + (["synchronous"] if synchronous else []),
+                    + (["synchronous"] if synchronous else [])
+                    + (["soak"] if soak_seconds else []),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=stderr,
@@ -830,13 +918,17 @@ def run(executable: Path, *, synchronous: bool = False) -> None:
                 reader.start()
                 # A last-resort deadline also bounds a failed child that continuously
                 # produces data or ignores connection-level cancellation.
-                watchdog = threading.Timer(90, child.kill)
+                watchdog = threading.Timer(90 + soak_seconds, child.kill)
                 watchdog.start()
                 try:
                     line = ready.get(timeout=15)
                     require(line.startswith(b"READY "), f"invalid ready line: {line!r}")
                     port = int(line.split()[1])
                     require(0 < port < 65536, f"invalid bound port: {port}")
+                    if soak_seconds:
+                        mode = "synchronous" if synchronous else "worker"
+                        print(f"SOAK mode={mode} pid={child.pid}", flush=True)
+                        soak(port, static_data, soak_seconds)
                     cases = (
                         ("keepalive and pipelining", lambda: keepalive_pipeline(port)),
                         (
@@ -896,9 +988,14 @@ def run(executable: Path, *, synchronous: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: python tests/http/smoke.py PATH_TO_MOX_HTTP_SMOKE")
-    executable = Path(sys.argv[1]).resolve(strict=True)
-    run(executable)
-    run(executable, synchronous=True)
+    parser = argparse.ArgumentParser(description="Run HTTP regression cases in both handler modes.")
+    parser.add_argument("executable", type=Path)
+    parser.add_argument("--soak-seconds", type=int, default=0,
+                        help="additional stability workload per mode (15 to 86400 seconds)")
+    args = parser.parse_args()
+    if args.soak_seconds and not 15 <= args.soak_seconds <= 86400:
+        parser.error("--soak-seconds must be zero or between 15 and 86400")
+    executable = args.executable.resolve(strict=True)
+    run(executable, soak_seconds=args.soak_seconds)
+    run(executable, synchronous=True, soak_seconds=args.soak_seconds)
     print("HTTP io-core smoke passed", flush=True)

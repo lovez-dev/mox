@@ -111,6 +111,11 @@ python tests/http/smoke.py zig-out/bin/mox-http-smoke
 ```
 
 On Windows, append `.exe` to the executable path.
+For a longer stability check, add `--soak-seconds 300` to the Python command (15–86400
+seconds per handler mode). The client exercises pipelining, echo and disk reads while
+idle sockets and incomplete uploads expire. It checks request accounting and cleanup
+between rounds and after shutdown. Use the printed server PIDs for external memory
+and handle sampling. This is a correctness check, not a throughput benchmark.
 
 From `io-core/`, run `zig build test -Doptimize=ReleaseSafe` for the core's unit and native-loop
 suite. HTTP performance comparisons against pinned axum and fasthttp versions run only in

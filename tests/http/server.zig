@@ -1,4 +1,4 @@
-//! Real-network regression fixture. Run through smoke.py to own its upstream and lifetime.
+//! Real-network regression fixture. The smoke and soak clients own the server lifetime.
 
 const std = @import("std");
 const mox = @import("mox");
@@ -345,15 +345,21 @@ fn ready(address: mox.io.Address) void {
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 3 and args.len != 4) return error.ExpectedUpstreamPortAndStaticFilePath;
+    const soak = args.len > 3 and std.mem.eql(u8, args[args.len - 1], "soak");
+    const argc = args.len - @as(usize, @intFromBool(soak));
+    if (argc != 3 and (argc != 4 or !std.mem.eql(u8, args[3], "synchronous"))) {
+        return error.ExpectedUpstreamPortAndStaticFilePath;
+    }
+    var metrics: mox.observability.Collector = .{};
     const upstream_port = try std.fmt.parseInt(u16, args[1], 10);
     var app: Application = .{ .server = .{
         .static_path = args[2],
         .loop_thread_id = mox.io.sync.Thread.currentId(),
-        .blocking = args.len == 3,
+        .blocking = argc == 3,
     } };
     const routes = [_]mox.router.Route{
         .{ .method = .GET, .path = "/", .handler = index },
+        .{ .method = .GET, .path = "/metrics", .handler = mox.observability.metricsHandler },
         .{ .method = .POST, .path = "/echo", .handler = echo },
         .{ .method = .GET, .path = "/value/:id", .handler = value },
         .{ .method = .POST, .path = "/json", .handler = jsonRoundTrip },
@@ -416,6 +422,7 @@ pub fn main(init: std.process.Init) !void {
         .address = mox.io.Address.loopback(0),
         .routes = &routes,
         .ready = ready,
+        .metrics = if (soak) &metrics else null,
         .control = &app.server.control,
         .application_state = &app.server,
         .error_handler = uploadError,
@@ -428,5 +435,22 @@ pub fn main(init: std.process.Init) !void {
         .max_inflight_requests = 8,
     });
     if (app.server.control.getState() != .stopped) return error.ServerDidNotStop;
+    // The client leaves this upload unfinished while the server drains. A final
+    // body callback or handler would incorrectly commit a truncated upload.
+    const interrupted = &app.uploads[29];
+    if (interrupted.initialized.load(.acquire) != 1 or
+        interrupted.deinitialized.load(.acquire) != 1 or
+        interrupted.finals.load(.acquire) != 0 or interrupted.handlers.load(.acquire) != 0)
+    {
+        return error.InvalidShutdownUploadLifecycle;
+    }
+    if (soak) {
+        const final = mox.observability.getMetrics(&metrics);
+        if (final.active_conns != 0 or final.active_requests != 0 or
+            final.total_requests != final.completed_requests + final.aborted_requests)
+        {
+            return error.UnretiredHttpResources;
+        }
+    }
     mox.io.console.write("STOPPED\n");
 }
