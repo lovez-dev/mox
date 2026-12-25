@@ -1,0 +1,68 @@
+name: HTTP stability
+
+on:
+  schedule:
+    - cron: "23 3 * * 0" # Sunday, UTC
+  workflow_dispatch:
+    inputs:
+      seconds_per_mode:
+        description: Seconds per handler mode (worker, then synchronous)
+        type: choice
+        required: true
+        default: "30"
+        options: ["30", "300", "3600"]
+
+permissions:
+  contents: read
+
+# A manual diagnostic must not interrupt the weekly soak.
+concurrency:
+  group: http-stability-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  soak:
+    name: HTTP soak / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.17.1"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Enable Linux io_uring
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.io_uring_disabled=0
+      - name: Build the HTTP smoke server
+        run: zig build http-smoke-server -Doptimize=ReleaseSafe -j2 --summary all
+      - name: Check sustained traffic, resource retirement and shutdown
+        shell: bash
+        env:
+          SOAK_SECONDS: ${{ github.event_name == 'schedule' && '3600' || inputs.seconds_per_mode }}
+          EXE_SUFFIX: ${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: >-
+          python tests/http/smoke.py "zig-out/bin/mox-http-smoke${EXE_SUFFIX}"
+          --soak-seconds "$SOAK_SECONDS"
+
+  protocols:
+    name: Extended protocol round trips
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.17.1"
+      - name: Vary payloads and fragment boundaries
+        run: zig build test-protocols --fuzz=100K -j2 --summary all

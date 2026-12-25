@@ -123,6 +123,12 @@ idle sockets and incomplete uploads expire. It checks request accounting and cle
 between rounds and after shutdown. Use the printed server PIDs for external memory
 and handle sampling. This is a correctness check, not a throughput benchmark.
 
+The [HTTP stability workflow](.github/workflows/stability.yml) runs Sundays at 03:23 UTC.
+On Linux, Windows and macOS, it runs each handler mode for one hour (`--soak-seconds 3600`)
+and repeats the TCP regression suite after each mode. For a manual run, choose 30 (default),
+300 or 3600 seconds per mode in GitHub Actions. An independent
+Linux job runs `zig build test-protocols --fuzz=100K -j2` on both triggers.
+
 From `io-core/`, run `zig build test -Doptimize=ReleaseSafe` for the core's unit and native-loop
 suite. HTTP performance comparisons against pinned axum and fasthttp versions run only in
 GitHub Actions; see the [benchmark guide](bench/http/README.md) for workloads, CPU isolation,
