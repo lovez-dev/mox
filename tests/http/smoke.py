@@ -15,6 +15,7 @@ from contextlib import ExitStack
 import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 from pathlib import Path
 import queue
 import socket
@@ -497,6 +498,93 @@ def rejected_uploads(port: int) -> None:
         wait_upload(port, upload_id, (1, 1, 0, length, checksum, 0, 0))
 
 
+def file_conditions(port: int, path: Path, data: bytes) -> None:
+    # Two versions with equal sizes and distinct mtimes within the same second.
+    stamp = 1709208000_100000000  # 2024-02-29 12:00:00.1 UTC
+    os.utime(path, ns=(stamp, stamp))
+    modified = b"Thu, 29 Feb 2024 12:00:00 GMT"
+    with Wire(port) as wire:
+        wire.send(request("GET", "/file"))
+        headers = expect_response(wire, data)
+        require(headers.get(b"last-modified") == modified, f"wrong file mtime: {headers!r}")
+        tag = headers[b"etag"]
+        require(tag.startswith(b'W/"') and tag.endswith(b'"'), "expected weak metadata tag")
+        require(headers.get(b"accept-ranges") == b"bytes", "missing byte range support")
+
+        for condition in (
+            b"If-Modified-Since: " + modified,
+            b"If-Modified-Since: Fri, 01 Mar 2024 00:00:00 GMT",
+            b"If-None-Match: *",
+            b'If-None-Match: "other", ' + tag[2:],
+            b'If-None-Match: "other"\r\nIf-None-Match: ' + tag,
+        ):
+            wire.send(request("GET", "/file", headers=condition + b"\r\nRange: bytes=1-3\r\n"))
+            cached = expect_response(wire, b"", 304)
+            require(cached.get(b"etag") == tag, "304 must preserve the validator")
+            require(b"content-range" not in cached, "condition must precede range selection")
+
+        for condition in (
+            b"If-Modified-Since: Thu, 29 Feb 2024 11:59:59 GMT",
+            b"If-Modified-Since: Fri, 31 Feb 2024 12:00:00 GMT",
+            b'If-None-Match: "other"\r\nIf-Modified-Since: ' + modified,
+        ):
+            wire.send(request("GET", "/file", headers=condition + b"\r\n"))
+            expect_response(wire, data)
+
+        wire.send(request("HEAD", "/file", headers=b"Range: bytes=2-4\r\n"))
+        status, head, _ = wire.response(head_only=True)
+        require(status == 200 and b"content-range" not in head, "HEAD must ignore Range")
+        require(int(head[b"content-length"]) == len(data), "HEAD must report full size")
+        wire.send(request("HEAD", "/file", headers=b"If-None-Match: " + tag + b"\r\n"))
+        expect_response(wire, b"", 304)
+
+        updated = b"X" + data[1:]
+        path.write_bytes(updated)
+        stamp += 500_000_000
+        os.utime(path, ns=(stamp, stamp))
+        wire.send(request("GET", "/file", headers=b"If-None-Match: " + tag + b"\r\n"))
+        fresh = expect_response(wire, updated)
+        require(fresh[b"etag"] != tag, "stale validator after subsecond edit")
+        require(fresh[b"last-modified"] == modified, "HTTP date lost second precision")
+    path.write_bytes(data)
+
+
+def file_ranges(port: int, path: Path, data: bytes) -> None:
+    total = len(data)
+    with Wire(port) as wire:
+        for spec, start, stop in (
+            ("0-0", 0, 1), ("17-90000", 17, 90001), ("31-", 31, total),
+            ("-9", total - 9, total), ("-999999", 0, total), ("9-999999", 9, total),
+        ):
+            wire.send(request("GET", "/file", headers=f"Range: bytes={spec}\r\n".encode()))
+            headers = expect_response(wire, data[start:stop], 206)
+            expected = f"bytes {start}-{stop - 1}/{total}".encode()
+            require(headers.get(b"content-range") == expected, f"incorrect range: {spec}")
+
+        for spec in (f"{total}-", "-0"):
+            wire.send(request("GET", "/file", headers=f"Range: bytes={spec}\r\n".encode()))
+            rejected = expect_response(wire, b"", 416)
+            require(rejected.get(b"content-range") == f"bytes */{total}".encode(), "wrong size")
+
+        for fields in (
+            b"Range: items=1-2", b"Range: bytes=1-2,4-5", b"Range: bytes=1-x",
+            b"Range: bytes=2-1", b"Range: bytes=1-2\r\nRange: bytes=4-5",
+            b'Range: bytes=1-2\r\nIf-Range: "stale"',
+            b"Range: bytes=1-2\r\nIf-Range: " + headers[b"etag"],
+            b"Range: bytes=1-2\r\nIf-Range: Sun, 06 Nov 1994 08:49:37 GMT",
+        ):
+            wire.send(request("GET", "/file", headers=fields + b"\r\n"))
+            full = expect_response(wire, data)
+            require(b"content-range" not in full, f"unexpected partial response: {fields!r}")
+
+        path.write_bytes(b"")
+        wire.send(request("GET", "/file") + request("GET", "/file", headers=b"Range: bytes=-1\r\n"))
+        expect_response(wire, b"")
+        empty = expect_response(wire, b"", 416)
+        require(empty.get(b"content-range") == b"bytes */0", "wrong empty file range")
+    path.write_bytes(data)
+
+
 def large_file_and_streams(port: int, static_data: bytes) -> None:
     with Wire(port) as wire:
         wire.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
@@ -763,6 +851,10 @@ def run(executable: Path, *, synchronous: bool = False) -> None:
                             "large body, disk file, stream and SSE",
                             lambda: large_file_and_streams(port, static_data),
                         ),
+                        ("disk cache validators and HEAD", lambda: file_conditions(
+                            port, static_path, static_data)),
+                        ("disk ranges and If-Range", lambda: file_ranges(
+                            port, static_path, static_data)),
                         ("bounded mixed pipeline and error boundaries", lambda: mixed_pipeline(port)),
                         ("delayed SSE after client write half-close", lambda: delayed_sse_half_close(port)),
                         ("invalid WebSocket Close and valid acknowledgement", lambda: websocket_invalid_close(port)),

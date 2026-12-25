@@ -521,6 +521,10 @@ pub const Loop = struct {
                 const info = op.file.?.stat(io) catch |err| return mapError(err);
                 op.file_info = .{
                     .size = info.size,
+                    .modified = .{
+                        .seconds = @intCast(@divFloor(info.mtime.nanoseconds, std.time.ns_per_s)),
+                        .nanoseconds = @intCast(@mod(info.mtime.nanoseconds, std.time.ns_per_s)),
+                    },
                     .kind = switch (info.kind) {
                         .file => .file,
                         .directory => .directory,

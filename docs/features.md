@@ -37,10 +37,19 @@ Caddy, nginx or a load balancer; the server itself listens for HTTP. HTTP/2 and 
 can terminate at that proxy. Configure CORS and authentication explicitly for your app.
 Database drivers, ORM, durable sessions and user/account policy remain application concerns.
 
-Filesystem-backed static files include `ETag`, `Last-Modified` and `Accept-Ranges: bytes`. They support
-`If-None-Match`, `If-Modified-Since`, and one `bytes` range (`start-end`, `start-`, or
-`-suffix`), returning `304`, `206`, or `416` as appropriate. Embedded assets use the in-memory
-response path and do not currently apply these validators or range handling. Multiple ranges are not supported.
+Filesystem-backed `200` responses to GET and HEAD support `If-None-Match` and
+`If-Modified-Since` (IMF-fixdate), in that order. The default weak `ETag` uses file size
+and the filesystem modification timestamp, including available subsecond precision.
+It cannot distinguish equal-size edits that preserve that timestamp. `Last-Modified` has
+one-second precision. A match returns `304` without reading the file body.
+
+GET supports a single byte range (`start-end`, `start-`, or `-suffix`). A satisfiable
+range returns `206`; an unsatisfiable one returns `416` with `Content-Range: bytes */size`.
+Malformed or multiple ranges and unknown units are ignored. HEAD ignores Range.
+`If-Range` requires an exact strong ETag supplied by the handler. Weak tags and dates
+fall back to the complete response because file metadata cannot prove byte identity.
+Embedded assets use the in-memory path without automatic validators or range handling.
+
 Upstream proxy routes currently use numeric IP endpoints and buffer complete requests and
 responses within configured limits. They do not provide upstream SSE pass-through, a
 connection pool or DNS discovery. Outbound proxy mode is not an unrestricted forward proxy.
