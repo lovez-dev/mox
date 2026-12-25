@@ -2681,6 +2681,120 @@ test "handler failures keep the original error in server observations only" {
     try std.testing.expectEqual(cases.len, collector.total_errors.load(.monotonic));
 }
 
+test "shutdown retains running handler storage and skips queued work across timeout races" {
+    const Probe = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        released: std.atomic.Value(bool) = .init(false),
+        calls: usize = 0,
+        closes: usize = 0,
+        end: ?response_types.Stream.End = null,
+        path_valid: bool = false,
+
+        const Self = @This();
+        const StreamState = struct { probe: *Self, path: []const u8 };
+
+        // The completion sink has no context argument and runs on the loop thread.
+        threadlocal var canceled: usize = 0;
+        threadlocal var timed_out: usize = 0;
+
+        fn observe(event: config_types.RequestEvent) void {
+            const cause = event.error_name orelse return;
+            if (std.mem.eql(u8, cause, "Canceled")) canceled += 1;
+            if (std.mem.eql(u8, cause, "TimedOut")) timed_out += 1;
+        }
+
+        fn handle(ctx: *context_types.Context) !response_types.Response {
+            const self: *@This() = @ptrCast(@alignCast(ctx.application_state.?));
+            self.calls += 1;
+            self.entered.store(true, .release);
+            while (!self.released.load(.acquire)) io.sync.Thread.yield();
+            // Even after forced shutdown the callback still owns the request arena.
+            const stream = try ctx.gpa.create(StreamState);
+            stream.* = .{ .probe = self, .path = ctx.request.path };
+            return .{ .stream = .{ .state = stream, .next = next, .close = close } };
+        }
+
+        fn next(_: *anyopaque, _: *response_types.StreamWriter) anyerror!void {
+            return error.UnexpectedStreamDispatch;
+        }
+
+        fn close(raw: *anyopaque, end: response_types.Stream.End) void {
+            const stream: *StreamState = @ptrCast(@alignCast(raw));
+            stream.probe.closes += 1;
+            stream.probe.end = end;
+            stream.probe.path_valid = std.mem.eql(u8, stream.path, "/work");
+        }
+    };
+
+    for ([_]bool{ false, true }) |expire_first| {
+        var probe: Probe = .{};
+        Probe.canceled = 0;
+        Probe.timed_out = 0;
+        var collector: @import("metrics.zig").Collector = .{};
+        var server: Server = undefined;
+        try server.init(.{
+            .gpa = std.testing.allocator,
+            .address = t.Address.loopback(0),
+            .routes = &.{.{ .method = .GET, .path = "/work", .handler = Probe.handle }},
+            .executor = .{ .threads = 1 },
+            .blocking_handlers = true,
+            .application_state = &probe,
+            .max_connections = 2,
+            .request_timeout_ms = 1,
+            .metrics = &collector,
+            .on_request_complete = Probe.observe,
+        });
+        {
+            defer server.deinit();
+            defer probe.released.store(true, .release);
+            const gpa = server.budget.allocator();
+            try server.connections.ensureTotalCapacity(gpa, 2);
+            for (0..2) |_| {
+                const c = try gpa.create(Server.Connection);
+                c.* = .{
+                    .server = &server,
+                    .transport = .{ .handle = null },
+                    .request_state = .{ .arena = std.heap.ArenaAllocator.init(gpa) },
+                };
+                server.connections.appendAssumeCapacity(c);
+                collector.connectionOpened();
+                try c.transport.input.appendSlice(gpa, "GET /work HTTP/1.1\r\nHost: x\r\n\r\n");
+                try c.processOne();
+            }
+            // The sole worker cannot start the second handler until we release the first.
+            const deadline = server.connections.items[1].options().deadline.?;
+            const limit = server.loop.now() + 5 * std.time.ns_per_s;
+            while (!probe.entered.load(.acquire) or server.loop.now() < deadline) {
+                if (server.loop.now() >= limit) return error.TestTimedOut;
+                io.sync.Thread.yield();
+            }
+            if (expire_first) {
+                var results: [1]t.Completion = undefined;
+                try std.testing.expectEqual(0, try server.loop.poll(&results, .none));
+            }
+            server.beginDrain(false);
+            for (server.connections.items) |c| try std.testing.expect(!c.transport.closing);
+            server.beginDrain(true);
+            server.beginDrain(true);
+            server.reap();
+            try std.testing.expectEqual(2, server.connections.items.len);
+            try std.testing.expectEqual(2, server.admission.active);
+            try std.testing.expectEqual(2, collector.active_requests.load(.monotonic));
+            try std.testing.expectEqual(0, probe.closes);
+        }
+        try std.testing.expectEqual(1, probe.calls);
+        try std.testing.expectEqual(1, probe.closes);
+        try std.testing.expect(probe.path_valid);
+        try std.testing.expectEqual(response_types.Stream.End.cancelled, probe.end.?);
+        try std.testing.expectEqual(2, if (expire_first) Probe.timed_out else Probe.canceled);
+        try std.testing.expectEqual(2, collector.aborted_requests.load(.monotonic));
+        try std.testing.expectEqual(0, collector.active_requests.load(.monotonic));
+        try std.testing.expectEqual(0, collector.active_conns.load(.monotonic));
+        try std.testing.expectEqual(0, server.admission.active);
+        try std.testing.expectEqual(0, server.budget.used);
+    }
+}
+
 test "worker completion publishes callback and operation errors on the loop" {
     const allocator = std.testing.allocator;
     var collector: @import("metrics.zig").Collector = .{};

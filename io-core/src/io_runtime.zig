@@ -862,6 +862,54 @@ test "runtime clock regression and relative deadline overflow are explicit" {
     try owner.runtime.runOnce(0);
 }
 
+test "pending reads keep the first cancellation cause across deadline and repeated shutdown" {
+    if (!native.is_supported) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |expire_first| {
+        var clock: TestClock = .{};
+        var buffers: [2][16]u8 = @splat(@splat(0xa5));
+        var owner = try TestOwner.init(clock.clock());
+        defer owner.deinit();
+        const runtime = &owner.runtime;
+        const pair = try owner.connectPair();
+        const explicit = try runtime.submitRead(pair.client, &buffers[0], .{ .deadline_ns = 10 });
+        const other = try runtime.submitRead(pair.server, &buffers[1], .{ .deadline_ns = 10 });
+        try runtime.runOnce(0);
+        try runtime.cancel(explicit);
+
+        // Both orders observe the same clock value. Only driving the timer before
+        // shutdown should turn the second cancellation into a timeout.
+        clock.value = 10;
+        if (expire_first) try runtime.runOnce(0);
+        try runtime.beginShutdown();
+        try runtime.beginShutdown();
+        try runtime.runOnce(0);
+        try std.testing.expectError(error.Closed, runtime.submitWrite(pair.client, "x", .{}));
+        try std.testing.expectError(error.InvalidHandle, runtime.release(explicit));
+        try std.testing.expectError(error.InvalidHandle, runtime.release(other));
+
+        for (0..2) |index| {
+            const completion = try owner.wait();
+            defer runtime.release(completion.id) catch unreachable;
+            if (std.meta.eql(completion.id, explicit)) {
+                try std.testing.expect(completion.result == .cancelled);
+            } else {
+                try std.testing.expectEqual(other, completion.id);
+                if (expire_first) {
+                    try std.testing.expect(completion.result == .failure);
+                    try std.testing.expectEqual(error.TimedOut, completion.result.failure);
+                } else {
+                    try std.testing.expect(completion.result == .cancelled);
+                }
+            }
+            try std.testing.expectEqual(IoRuntime.State.draining, runtime.state());
+            if (index == 0) try runtime.beginShutdown();
+        }
+        try std.testing.expectEqual(IoRuntime.State.stopped, runtime.state());
+        try std.testing.expectEqual(@as(?native.Completion, null), try runtime.takeCompleted());
+        try std.testing.expectEqualDeep(@as([2][16]u8, @splat(@splat(0xa5))), buffers);
+    }
+}
+
 test "runtime native read timeout retains the operation until completion release" {
     if (!native.is_supported) return error.SkipZigTest;
     var clock: TestClock = .{};
