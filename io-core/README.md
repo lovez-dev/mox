@@ -166,7 +166,8 @@ zig build test -Doptimize=ReleaseSafe
 CI runs formatting once on Linux and ReleaseSafe unit/native-loop tests on Linux, Windows and
 macOS, including the real HTTP protocol regression client. Sanitizers and cross-compilation
 are separate checks. Performance runs are restricted to GitHub Actions.
-FreeBSD runtime validation requires a native runner.
+The [FreeBSD native tests](../.github/workflows/freebsd.yml) workflow runs this package's
+ReleaseSafe tests and the framework's TCP regression suite inside a FreeBSD 15.2 amd64 VM.
 
 The [HTTP comparison workflow](../bench/http/README.md) measures the complete framework
 against pinned axum and fasthttp versions on the same CI runner. The older

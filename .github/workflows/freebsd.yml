@@ -1,0 +1,69 @@
+name: FreeBSD native tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/freebsd.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freebsd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: FreeBSD 15.2 / amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Boot FreeBSD
+        uses: cross-platform-actions/action@db61eca8a6cb4d8310b1822dc596b86eac820d4e # v1.9.0
+        with:
+          operating_system: freebsd
+          version: "15.2"
+          architecture: x86-64
+          shell: sh
+          sync_files: "false"
+      - name: Verify guest and install Zig and Python
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: |
+          set -eu
+          uname -a
+          test "$(uname -s)" = FreeBSD
+          test "$(uname -m)" = amd64
+          sudo pkg install -y python3
+          python3 --version
+          archive=zig-x86_64-freebsd-0.17.1.tar.xz
+          download() {
+            curl -fsSL --proto '=https' --connect-timeout 20 --max-time 300 \
+              "$1" -o "$HOME/$archive"
+          }
+          download "https://ziglang.org/download/0.17.1/$archive" ||
+            download "https://zig.linus.dev/zig/$archive?source=mox"
+          digest=fd8b9728f05db2a9942fc1f18087c0e0d6dfccb7a51557b06cf026d3e4c78542
+          test "$(sha256 -q "$HOME/$archive")" = "$digest"
+          tar -xJf "$HOME/$archive" -C "$HOME"
+          export PATH="$HOME/zig-x86_64-freebsd-0.17.1:$PATH"
+          test "$(zig version)" = 0.17.1
+      - name: Test native kqueue and I/O runtime
+        shell: cpa.sh {0} --sync-files none
+        run: |
+          set -eu
+          export PATH="$HOME/zig-x86_64-freebsd-0.17.1:$PATH"
+          cd io-core
+          zig build test -Doptimize=ReleaseSafe -j2 --summary all
+      - name: Test HTTP framework and build smoke server
+        shell: cpa.sh {0} --sync-files none
+        run: |
+          set -eu
+          export PATH="$HOME/zig-x86_64-freebsd-0.17.1:$PATH"
+          zig build check test http-smoke-server -Doptimize=ReleaseSafe -j2 --summary all
+      - name: Exercise TCP, worker callbacks and shutdown in both handler modes
+        shell: cpa.sh {0} --sync-files none
+        run: python3 tests/http/smoke.py zig-out/bin/mox-http-smoke

@@ -67,9 +67,10 @@ read-only access. The normal CI additionally builds and runs `examples/io/embed`
 the public `embed()` build helper. Run the resulting protocol server with
 `tests/http/smoke.py` for the real socket regression suite. Standalone core
 unit/native tests run from `io-core/` with `zig build test -Doptimize=ReleaseSafe`.
-The normal GitHub CI runs these checks on Linux, Windows and macOS. FreeBSD requires
-separate runtime validation. The parser has fuzz entry points; a normal unit-test run
-is not evidence of a sustained fuzz campaign or prolonged load stability.
+The normal GitHub CI runs these checks on Linux, Windows and macOS. A separate
+[FreeBSD workflow](../.github/workflows/freebsd.yml) runs them in an amd64 FreeBSD VM.
+The parser has fuzz entry points; a normal unit-test run is not evidence of a sustained fuzz
+campaign or prolonged load stability.
 
 Performance comparisons run **only in GitHub Actions**, via the separate manual
 [HTTP performance workflow](../.github/workflows/performance.yml). See the

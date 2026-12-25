@@ -144,7 +144,11 @@ configuration for the HTTP framework and I/O core. Each job also runs the HTTP p
 regression client; Linux also checks formatting across the repository. A separate manually
 triggered performance workflow executes the comparison suite. Sanitizers and cross-compilation
 are additional verification tools; performance measurements are restricted to GitHub Actions.
-FreeBSD still requires validation on a native runner.
+
+The separate [FreeBSD native tests](.github/workflows/freebsd.yml) workflow boots an amd64
+FreeBSD 15.2 VM and builds and runs both suites and the TCP client inside the guest. Run it
+from Actions with **Run workflow**, or use `gh workflow run freebsd.yml --ref main`. It also
+runs when the workflow file changes on `main`. Cross-compilation alone does not exercise kqueue.
 
 ## License
 
