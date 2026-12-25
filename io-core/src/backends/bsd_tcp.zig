@@ -523,12 +523,15 @@ const native = if (is_supported) struct {
         try std.testing.expectError(error.BrokenPipe, send(client, "x"));
         try waitReady(accepted.fd, c.POLL.IN);
         try std.testing.expectEqual(@as(usize, 0), try recv(accepted.fd, &byte));
+
+        // Exercise SHUT_RD before the peer sends its FIN. After both FINs, FreeBSD
+        // may already consider the client disconnected and return ENOTCONN.
+        try shutdown(client, .recv);
         shutdown(accepted.fd, .both) catch |err| switch (err) {
             // Darwin can report ENOTCONN after observing the peer's send-half EOF.
             error.NotConnected => {},
             else => return err,
         };
-        try shutdown(client, .recv);
     }
 } else struct {};
 
