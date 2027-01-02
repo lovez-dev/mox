@@ -1,0 +1,28 @@
+.{
+    .name = .mox,
+    .version = "0.1.0",
+    .fingerprint = 0x3f50f07f12876f0,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .iobolt = .{
+            .url = "git+https://github.com/lovez-dev/iobolt.git#3daf3338c38f006d2892f5106bb52ff379d2ddf5",
+            .hash = "iobolt-0.1.0-JYXqRQbQFwBTXmaxfM7dPWfejUsxE6j317jDb1S61ebI",
+        },
+        .zlap = .{
+            .lazy = true,
+            .url = "git+https://github.com/lovez-dev/zlap.git#2709819ed5da54d02d8ae5017d90887c46ffd75c",
+            .hash = "zlap-0.1.0-o7HR1MPGAABv4Ay6euDWSvVHZmnI9ZzC3iLrKozRRaVj",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "build",
+        "docs",
+        "examples",
+        "benchmarks",
+        "src",
+        "LICENSE",
+        "README.md",
+    },
+}

@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  test:
+    name: Zig / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    steps:
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Enable Linux io_uring
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.io_uring_disabled=0
+      - name: Check formatting and examples
+        run: zig build check -Doptimize=ReleaseSafe --summary all
+      - name: Test HTTP framework
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+      - name: Check generated protocol round trips
+        if: runner.os == 'Linux'
+        run: zig build test-protocols --fuzz=1K --summary all
+
+  freebsd:
+    name: FreeBSD 15.2 / amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - name: Boot FreeBSD
+        uses: cross-platform-actions/action@db61eca8a6cb4d8310b1822dc596b86eac820d4e # v1.9.0
+        with:
+          operating_system: freebsd
+          version: "15.2"
+          architecture: x86-64
+          shell: sh
+          sync_files: "false"
+      - name: Verify guest and install Zig
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: |
+          set -eu
+          uname -a
+          test "$(uname -s)" = FreeBSD
+          test "$(uname -m)" = amd64
+          version="${{ env.ZIG_VERSION }}"
+          archive="zig-x86_64-freebsd-$version.tar.xz"
+          download() {
+            curl -fsSL --proto '=https' --connect-timeout 20 --max-time 300 \
+              "$1" -o "$HOME/$archive"
+          }
+          download "https://ziglang.org/download/$version/$archive" ||
+            download "https://zig.linus.dev/zig/$archive?source=mox"
+          digest=fd8b9728f05db2a9942fc1f18087c0e0d6dfccb7a51557b06cf026d3e4c78542
+          test "$(sha256 -q "$HOME/$archive")" = "$digest"
+          mkdir -p "$HOME/zig"
+          tar -xJf "$HOME/$archive" --strip-components 1 -C "$HOME/zig"
+          test "$("$HOME/zig/zig" version)" = "$version"
+      - name: Test HTTP framework
+        shell: cpa.sh {0} --sync-files none
+        run: |
+          set -eu
+          "$HOME/zig/zig" build test -Doptimize=ReleaseSafe --summary all
+
+  package:
+    name: Installed package / Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+      - name: Test installed package
+        shell: bash
+        run: |
+          consumer=$(mktemp -d "$RUNNER_TEMP/consumer-XXXXXXXX")
+          git archive --format=tar HEAD > "$consumer/mox.tar"
+          cp src/embedded_test.zig "$consumer/"
+          cd "$consumer"
+
+          unset ZIG_LOCAL_CACHE_DIR ZIG_LOCAL_PKG_DIR
+          export ZIG_GLOBAL_CACHE_DIR="$PWD/global-cache"
+          zig init --minimal
+          zig fetch --save=mox mox.tar
+          mkdir -p assets/nested
+          printf 'Hello from embedded assets.\n' > assets/nested/message.txt
+
+          cat > build.zig <<'ZIG'
+          const std = @import("std");
+
+          pub fn build(b: *std.Build) void {
+              const target = b.standardTargetOptions(.{});
+              const optimize = b.standardOptimizeOption(.{});
+              const mox = b.dependency("mox", .{ .target = target, .optimize = optimize });
+              const assets = @import("mox").embed(b, .{ .directory = b.path("assets") });
+              const tests = b.addTest(.{
+                  .root_module = b.createModule(.{
+                      .root_source_file = b.path("embedded_test.zig"),
+                      .target = target,
+                      .optimize = optimize,
+                      .imports = &.{
+                          .{ .name = "mox", .module = mox.module("mox") },
+                          .{ .name = "iobolt", .module = mox.module("iobolt") },
+                          .{ .name = "assets", .module = assets },
+                      },
+                  }),
+              });
+
+              const run = b.addRunArtifact(tests);
+              b.step("test", "Test the installed package").dependOn(&run.step);
+          }
+          ZIG
+          zig build test -Doptimize=ReleaseSafe --summary all

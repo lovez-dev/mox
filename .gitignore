@@ -1,0 +1,20 @@
+# Build outputs and caches
+zig-out/
+/zig-out-*/
+.zig-cache/
+zig-cache/
+zig-pkg/
+out/
+tmp/
+
+# Local settings
+.env
+.env.*
+!.env.example
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
